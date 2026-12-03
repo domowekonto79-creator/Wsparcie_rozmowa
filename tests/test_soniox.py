@@ -1,0 +1,186 @@
+import asyncio
+import json
+from contextlib import asynccontextmanager
+
+import pytest
+from websockets.asyncio.server import serve
+
+from wsparcie_rozmowa.audio.types import AudioChunk
+from wsparcie_rozmowa.stt.base import SttGap, SttStatus, SttUpdate
+from wsparcie_rozmowa.stt.soniox import SonioxTranscriber
+
+CHUNK = bytes(3200)  # 100 ms
+
+
+def chunk(i):
+    return AudioChunk(i * 0.1, CHUNK)
+
+
+class FakeSoniox:
+    """Serwer udający Soniox. behaviours[i] obsługuje i-te połączenie."""
+
+    def __init__(self, behaviours):
+        self.behaviours = behaviours
+        self.configs, self.auth, self.audio_bytes = [], [], []
+
+    async def handler(self, ws):
+        idx = len(self.configs)
+        self.configs.append(json.loads(await ws.recv()))
+        self.auth.append(ws.request.headers.get("Authorization"))
+        self.audio_bytes.append(0)
+        await self.behaviours[idx](self, idx, ws)
+
+
+async def echo_words(server, idx, ws):
+    """Na każdy fragment audio odpowiada jednym słowem ostatecznym."""
+    async for msg in ws:
+        ms = server.audio_bytes[idx] // 32
+        if isinstance(msg, bytes):
+            server.audio_bytes[idx] += len(msg)
+            ms = server.audio_bytes[idx] // 32
+            await ws.send(json.dumps({
+                "tokens": [{"text": " słowo", "start_ms": ms - 100, "end_ms": ms, "is_final": True, "speaker": "1"}],
+                "final_audio_proc_ms": ms,
+                "total_audio_proc_ms": ms,
+            }))
+        elif msg == "":
+            await ws.send(json.dumps({"tokens": [], "final_audio_proc_ms": ms, "total_audio_proc_ms": ms, "finished": True}))
+            return
+
+
+async def reject_key(server, idx, ws):
+    await ws.send(json.dumps({"tokens": [], "error_code": 401, "error_type": "unauthenticated", "error_message": "Invalid API key"}))
+    await ws.close()
+
+
+async def swallow_then_drop(server, idx, ws):
+    """Przyjmuje 2 fragmenty bez odpowiedzi i zrywa połączenie."""
+    count = 0
+    async for msg in ws:
+        if isinstance(msg, bytes):
+            server.audio_bytes[idx] += len(msg)
+            count += 1
+            if count == 2:
+                await ws.close(code=1011)
+                return
+
+
+@asynccontextmanager
+async def running(server):
+    async with serve(server.handler, "127.0.0.1", 0) as srv:
+        port = list(srv.sockets)[0].getsockname()[1]
+        yield f"ws://127.0.0.1:{port}"
+
+
+async def wait_for(pred, timeout=3.0):
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while not pred():
+        if loop.time() > deadline:
+            raise AssertionError("timeout")
+        await asyncio.sleep(0.01)
+
+
+def finals(events):
+    return [tok for e in events if isinstance(e, SttUpdate) for tok in e.final]
+
+
+async def test_streams_audio_and_emits_final_tokens():
+    server = FakeSoniox([echo_words])
+    events = []
+    async with running(server) as url:
+        t = SonioxTranscriber("test-key", "pl", True, events.append, url=url)
+        await t.start()
+        for i in range(3):
+            t.send_audio(chunk(i))
+        await wait_for(lambda: len(finals(events)) == 3)
+        await t.stop(timeout=2)
+    assert server.auth == ["Bearer test-key"]
+    cfg = server.configs[0]
+    assert cfg["language_hints"] == ["pl"]
+    assert cfg["enable_speaker_diarization"] is True
+    assert cfg["audio_format"] == "pcm_s16le" and cfg["sample_rate"] == 16000
+    assert [round(tok.t_end, 2) for tok in finals(events)] == [0.1, 0.2, 0.3]
+    assert SttStatus("connected") in events
+    assert events[-1] == SttStatus("stopped")
+
+
+async def test_invalid_key_is_fatal_and_not_retried():
+    server = FakeSoniox([reject_key, echo_words])
+    events = []
+    async with running(server) as url:
+        t = SonioxTranscriber("bad", "pl", False, events.append, url=url, backoff=(0.01,))
+        await t.start()
+        await wait_for(lambda: any(isinstance(e, SttStatus) and e.state == "error" for e in events))
+        await t.stop(timeout=1)
+    assert len(server.configs) == 1
+    err = next(e for e in events if isinstance(e, SttStatus) and e.state == "error")
+    assert "401" in err.message
+
+
+async def test_reconnect_resends_unfinalized_audio_with_correct_offset():
+    server = FakeSoniox([swallow_then_drop, echo_words])
+    events = []
+    async with running(server) as url:
+        t = SonioxTranscriber("k", "pl", False, events.append, url=url, backoff=(0.01,))
+        await t.start()
+        t.send_audio(chunk(0))
+        t.send_audio(chunk(1))
+        await wait_for(lambda: len(server.configs) == 2)
+        t.send_audio(chunk(2))
+        await wait_for(lambda: len(server.audio_bytes) == 2 and server.audio_bytes[1] == 3 * len(CHUNK))
+        await wait_for(lambda: len(finals(events)) == 3)
+        await t.stop(timeout=2)
+    assert [round(tok.t_end, 2) for tok in finals(events)] == [0.1, 0.2, 0.3]
+    assert any(isinstance(e, SttStatus) and e.state == "reconnecting" for e in events)
+
+
+def test_buffer_overflow_reports_single_gap():
+    events = []
+    t = SonioxTranscriber("k", "pl", False, events.append, url="ws://127.0.0.1:9")
+    t.BUFFER_SECONDS = 0.5
+    for i in range(10):
+        t.send_audio(chunk(i))
+    assert sum(c.duration for c in t._pending) <= 0.5 + 1e-9
+    t._flush_dropped()
+    gaps = [e for e in events if isinstance(e, SttGap)]
+    assert len(gaps) == 1
+    assert gaps[0].t_start == 0.0 and abs(gaps[0].t_end - 0.5) < 1e-9
+
+
+async def garbage_then_echo(server, idx, ws):
+    await ws.send("to nie jest json")
+    await echo_words(server, idx, ws)
+
+
+async def test_malformed_response_is_skipped():
+    server = FakeSoniox([garbage_then_echo])
+    events = []
+    async with running(server) as url:
+        t = SonioxTranscriber("k", "pl", False, events.append, url=url)
+        await t.start()
+        t.send_audio(chunk(0))
+        await wait_for(lambda: len(finals(events)) == 1)
+        await t.stop(timeout=2)
+    assert len(server.configs) == 1
+    assert not any(isinstance(e, SttStatus) and e.state == "error" for e in events)
+
+
+async def test_endpoint_detection_flag_reaches_config():
+    server = FakeSoniox([echo_words])
+    async with running(server) as url:
+        t = SonioxTranscriber("k", "pl", True, lambda e: None, endpoint_detection=False, url=url)
+        await t.start()
+        await wait_for(lambda: len(server.configs) == 1)
+        await t.stop(timeout=2)
+    assert server.configs[0]["enable_endpoint_detection"] is False
+
+
+def test_release_finalized_trims_straddling_chunk():
+    t = SonioxTranscriber("k", "pl", False, lambda e: None, url="ws://127.0.0.1:9")
+    t._inflight.extend([chunk(0), chunk(1)])
+    t._release_finalized(0.15)
+    assert len(t._inflight) == 1
+    c = t._inflight[0]
+    assert c.t_start == pytest.approx(0.15)
+    assert c.duration == pytest.approx(0.05)
