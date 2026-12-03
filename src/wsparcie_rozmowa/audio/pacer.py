@@ -6,17 +6,21 @@ from .types import BYTES_PER_SAMPLE, SAMPLE_RATE, AudioChunk
 class Pacer:
     """Utrzymuje oś czasu audio kanału zgodną z zegarem sesji.
 
-    Loopback WASAPI nie dostarcza danych w ciszy. Gdy oś kanału opóźnia się
-    o więcej niż MAX_LAG, dosypujemy ciszę - dzięki temu czasy zwracane przez
-    dostawcę transkrypcji odpowiadają czasowi sesji, a połączenie nie wygasa.
+    Loopback WASAPI nie dostarcza danych w ciszy. Gdy kanał milczy od IDLE s,
+    a jego oś opóźnia się o więcej niż MAX_LAG, dosypujemy ciszę - dzięki temu
+    czasy zwracane przez dostawcę transkrypcji odpowiadają czasowi sesji,
+    a połączenie nie wygasa. Spóźnione (ale płynące) dane nie są dopełniane.
     """
 
     MAX_LAG = 0.3
     TARGET_LAG = 0.1
+    IDLE = 0.4
 
     def __init__(self, emit: Callable[[AudioChunk], None]) -> None:
         self._emit = emit
         self._samples = 0
+        self._seen = 0
+        self._last_data = 0.0
 
     @property
     def position(self) -> float:
@@ -31,7 +35,10 @@ class Pacer:
 
     def tick(self, now: float) -> None:
         """now: sekundy od startu sesji."""
-        if now - self.position <= self.MAX_LAG:
+        if self._samples != self._seen:
+            self._seen = self._samples
+            self._last_data = now
+        if now - self.position <= self.MAX_LAG or now - self._last_data < self.IDLE:
             return
         missing = int((now - self.TARGET_LAG - self.position) * SAMPLE_RATE)
         step = SAMPLE_RATE // 10
@@ -39,3 +46,4 @@ class Pacer:
             n = min(step, missing)
             self.push(bytes(n * BYTES_PER_SAMPLE))
             missing -= n
+        self._seen = self._samples  # własna cisza nie liczy się jako nowe dane
