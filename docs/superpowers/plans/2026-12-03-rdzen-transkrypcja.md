@@ -626,6 +626,8 @@ git commit -m "feat(stt): interfejs transkrypcji i protokół Soniox"
 
 ### Task 5: SonioxTranscriber — połączenie, bufor, ponowne łączenie
 
+> **Uwaga:** uwzględnij poprawki B (pkt 2) i D z sekcji „Poprawki po przeglądzie zadań 1–4” na końcu planu.
+
 **Files:**
 - Create: `src/wsparcie_rozmowa/stt/soniox.py`
 - Test: `tests/test_soniox.py`
@@ -1162,6 +1164,8 @@ git commit -m "feat: atrapy transkrypcji i przechwytu do trybu demo"
 ---
 
 ### Task 7: Transkrypt — składanie wypowiedzi
+
+> **Uwaga:** uwzględnij poprawki C (pkt 1) z sekcji „Poprawki po przeglądzie zadań 1–4” na końcu planu.
 
 **Files:**
 - Create: `src/wsparcie_rozmowa/transcript/model.py`
@@ -1769,6 +1773,8 @@ git commit -m "feat(config): ustawienia w JSON i klucz API w Menedżerze poświa
 ---
 
 ### Task 10: Sesja rozmowy — orkiestracja
+
+> **Uwaga:** uwzględnij poprawki C (pkt 2) z sekcji „Poprawki po przeglądzie zadań 1–4” na końcu planu.
 
 **Files:**
 - Create: `src/wsparcie_rozmowa/session.py`
@@ -2407,6 +2413,8 @@ git commit -m "feat(ui): renderowanie transkryptu do HTML"
 
 ### Task 13: Okienko, ustawienia, punkt startowy i tryb demo
 
+> **Uwaga:** uwzględnij poprawki B (pkt 3) z sekcji „Poprawki po przeglądzie zadań 1–4” na końcu planu.
+
 **Files:**
 - Create: `src/wsparcie_rozmowa/ui/dialogs.py`, `src/wsparcie_rozmowa/ui/settings.py`, `src/wsparcie_rozmowa/ui/overlay.py`, `src/wsparcie_rozmowa/app.py`, `uruchom.bat`
 - Test: `tests/test_overlay_smoke.py`
@@ -2946,6 +2954,8 @@ git commit -m "feat(ui): okienko na wierzchu, ustawienia, punkt startowy i tryb 
 
 ### Task 14: Test Soniox na pliku i konfiguracja konta (z użytkownikiem)
 
+> **Uwaga:** uwzględnij poprawki B (pkt 4) z sekcji „Poprawki po przeglądzie zadań 1–4” na końcu planu.
+
 **Files:**
 - Create: `scripts/test_soniox_plik.py`
 - Modify: `docs/superpowers/specs/2026-12-03-rdzen-transkrypcja-design.md` (sekcja 10 — wyniki)
@@ -3093,3 +3103,307 @@ Dopisz w sekcji 7 specyfikacji wynik testu akceptacyjnego (data, co działa, zna
 git add docs/superpowers/specs/2026-12-03-rdzen-transkrypcja-design.md
 git commit -m "docs: wynik testu akceptacyjnego części 1"
 ```
+
+---
+
+## Poprawki po przeglądzie zadań 1–4 (obowiązują)
+
+Przegląd (Opus) zadań 1–4 wykazał dwa ryzyka i dwie luki w zadaniu 5. Poniższe poprawki **zastępują** odpowiadające im fragmenty zadań. Zadania, których dotyczą, mają na początku odsyłacz do tej sekcji.
+
+### Poprawka A — Pacer: cisza tylko, gdy kanał milczy (zmienia Task 3)
+
+Problem: przy opóźnionej dostawie z mikrofonu `tick` wstawiał ciszę w środek ciągłej mowy, a oś czasu mikrofonu zostawała trwale przesunięta. Rozwiązanie: dosypujemy ciszę tylko wtedy, gdy od `IDLE` s nie przyszły nowe dane.
+
+`src/wsparcie_rozmowa/audio/pacer.py` — pełna nowa treść:
+```python
+from typing import Callable
+
+from .types import BYTES_PER_SAMPLE, SAMPLE_RATE, AudioChunk
+
+
+class Pacer:
+    """Utrzymuje oś czasu audio kanału zgodną z zegarem sesji.
+
+    Loopback WASAPI nie dostarcza danych w ciszy. Gdy kanał milczy od IDLE s,
+    a jego oś opóźnia się o więcej niż MAX_LAG, dosypujemy ciszę - dzięki temu
+    czasy zwracane przez dostawcę transkrypcji odpowiadają czasowi sesji,
+    a połączenie nie wygasa. Spóźnione (ale płynące) dane nie są dopełniane.
+    """
+
+    MAX_LAG = 0.3
+    TARGET_LAG = 0.1
+    IDLE = 0.4
+
+    def __init__(self, emit: Callable[[AudioChunk], None]) -> None:
+        self._emit = emit
+        self._samples = 0
+        self._seen = 0
+        self._last_data = 0.0
+
+    @property
+    def position(self) -> float:
+        return self._samples / SAMPLE_RATE
+
+    def push(self, pcm: bytes) -> None:
+        if not pcm:
+            return
+        chunk = AudioChunk(self.position, pcm)
+        self._samples += len(pcm) // BYTES_PER_SAMPLE
+        self._emit(chunk)
+
+    def tick(self, now: float) -> None:
+        """now: sekundy od startu sesji."""
+        if self._samples != self._seen:
+            self._seen = self._samples
+            self._last_data = now
+        if now - self.position <= self.MAX_LAG or now - self._last_data < self.IDLE:
+            return
+        missing = int((now - self.TARGET_LAG - self.position) * SAMPLE_RATE)
+        step = SAMPLE_RATE // 10
+        while missing > 0:
+            n = min(step, missing)
+            self.push(bytes(n * BYTES_PER_SAMPLE))
+            missing -= n
+        self._seen = self._samples  # własna cisza nie liczy się jako nowe dane
+```
+
+`tests/test_pacer.py` — pełna nowa treść (asercje na liczbach zmiennoprzecinkowych przez `pytest.approx`):
+```python
+import pytest
+
+from wsparcie_rozmowa.audio.pacer import Pacer
+
+
+def test_push_assigns_consecutive_timestamps():
+    got = []
+    p = Pacer(got.append)
+    p.push(bytes(3200))
+    p.push(bytes(3200))
+    assert [c.t_start for c in got] == pytest.approx([0.0, 0.1])
+    assert p.position == pytest.approx(0.2)
+
+
+def test_push_ignores_empty():
+    got = []
+    p = Pacer(got.append)
+    p.push(b"")
+    assert got == []
+
+
+def test_tick_fills_silence_when_channel_is_idle():
+    got = []
+    p = Pacer(got.append)
+    p.tick(1.0)
+    assert p.position == pytest.approx(0.9)
+    assert all(c.pcm == bytes(len(c.pcm)) for c in got)
+    assert all(c.duration <= 0.1 + 1e-9 for c in got)
+
+
+def test_tick_does_nothing_when_not_lagging():
+    got = []
+    p = Pacer(got.append)
+    p.push(bytes(3200 * 9))  # 0,9 s
+    got.clear()
+    p.tick(1.1)
+    assert got == []
+
+
+def test_late_but_flowing_audio_is_not_padded():
+    got = []
+    p = Pacer(got.append)
+    p.push(bytes(3200))  # 0,1 s
+    p.tick(0.2)          # dane właśnie przyszły
+    p.tick(0.5)          # oś opóźniona o 0,4 s, ale kanał nie milczy od 0,4 s
+    assert p.position == pytest.approx(0.1)
+    assert len(got) == 1
+
+
+def test_push_after_padding_continues_timeline():
+    got = []
+    p = Pacer(got.append)
+    p.tick(1.0)          # cisza do 0,9 s
+    p.push(bytes(3200))
+    assert got[-1].t_start == pytest.approx(0.9)
+    assert p.position == pytest.approx(1.0)
+```
+
+Commit: `fix(audio): Pacer dosypuje ciszę tylko, gdy kanał milczy`
+
+### Poprawka B — wykrywanie końca wypowiedzi wyłączane per kanał (zmienia Task 4, 5, 13, 14)
+
+Dokumentacja Soniox: wykrywanie końca wypowiedzi pogarsza dokładność diaryzacji. Domyślnie: mikrofon — włączone, kanał rozmówców (diaryzacja) — wyłączone; do porównania w Task 14.
+
+1. `src/wsparcie_rozmowa/stt/soniox_protocol.py` — `build_config` dostaje parametr:
+```python
+def build_config(language: str, diarization: bool, endpoint_detection: bool = True) -> str:
+    return json.dumps({
+        "model": MODEL,
+        "audio_format": "pcm_s16le",
+        "sample_rate": 16000,
+        "num_channels": 1,
+        "language_hints": [language],
+        "language_hints_strict": True,
+        "enable_speaker_diarization": diarization,
+        "enable_endpoint_detection": endpoint_detection,
+    })
+```
+Test dopisany w `tests/test_soniox_protocol.py`:
+```python
+def test_build_config_can_disable_endpoint_detection():
+    cfg = json.loads(build_config("pl", diarization=True, endpoint_detection=False))
+    assert cfg["enable_endpoint_detection"] is False
+```
+W tym samym pliku w `test_parse_splits_final_and_partial_and_applies_offset` zamień asercję na tokenach ostatecznych na:
+```python
+    [final] = r.update.final
+    assert (final.text, final.speaker) == ("Dzień", "1")
+    assert (final.t_start, final.t_end) == pytest.approx((10.1, 10.4))
+```
+i dodaj `import pytest` na górze. Commit: `feat(stt): wykrywanie końca wypowiedzi konfigurowane per kanał`
+
+2. Task 5: `SonioxTranscriber.__init__` dostaje parametr `endpoint_detection: bool = True` (po `on_event`, przed `url`), zapisuje go w `self._endpoint_detection` i przekazuje w `_session`: `build_config(self._language, self._diarization, self._endpoint_detection)`.
+
+3. Task 13 (`app.py`, gałąź nie-demo): `return SonioxTranscriber(key, language, diarization, on_event, endpoint_detection=not diarization)`.
+
+4. Task 14 (`scripts/test_soniox_plik.py`): dodaj argument `parser.add_argument("--endpoint", choices=["auto", "on", "off"], default="auto")`; w `run` przyjmij parametr `endpoint: str` i utwórz transkrypcję z `endpoint_detection = (not diarization) if endpoint == "auto" else endpoint == "on"`. W skrypcie wypowiedź jest wypisywana przy `endpoint` **albo** gdy od ostatniego tokenu minęło ≥ 1,5 s (bez `<end>` skrypt inaczej nic by nie wypisał) — zastąp warunek `if event.endpoint and buffer:` przez:
+```python
+        gap = len(buffer) >= 2 and buffer[-1].t_start - buffer[-2].t_end >= 1.5
+        if (event.endpoint or gap) and buffer:
+```
+W kroku 4 Task 14 uruchom test dwukrotnie: `--diaryzacja --endpoint off` oraz `--diaryzacja --endpoint on`, i porównaj rozróżnianie mówców oraz opóźnienie.
+
+### Poprawka C — Transkrypt zamyka „zastygłe” wypowiedzi (zmienia Task 7 i 10)
+
+Bez `<end>` wypowiedź rozmówcy zamykała się dopiero przy następnym tokenie. Dodajemy zamykanie po `STALE_AFTER` s bez nowych tokenów.
+
+1. Task 7, `src/wsparcie_rozmowa/transcript/model.py`: obok `PAUSE_SPLIT` dodaj stałą `STALE_AFTER = 3.0  # s bez nowych tokenów - wypowiedź uznajemy za zakończoną`, a w klasie `Transcript` (po `finalize_all`) metodę:
+```python
+    def finalize_stale(self, now: float) -> None:
+        """Zamyka wypowiedzi, do których od STALE_AFTER s nie przybyły tokeny (np. bez <end>)."""
+        changed = False
+        for channel, state in self._channels.items():
+            if state.current and not state.partial and now - state.current[-1].t_end >= STALE_AFTER:
+                self._finalize_current(channel)
+                changed = True
+        if changed:
+            self._notify_changed()
+```
+Testy dopisane w `tests/test_transcript.py`:
+```python
+def test_finalize_stale_closes_quiet_utterance():
+    tr = Transcript()
+    tr.apply("loopback", SttUpdate(final=(tok("Tak", 0.0, "1"),)))
+    tr.finalize_stale(2.0)
+    assert tr.entries() == []
+    tr.finalize_stale(3.5)
+    assert [u.text for u in tr.entries()] == ["Tak"]
+
+
+def test_finalize_stale_waits_while_partial_pending():
+    tr = Transcript()
+    tr.apply("loopback", SttUpdate(final=(tok("Tak", 0.0, "1"),), partial=(tok(" i", 0.4, "1"),)))
+    tr.finalize_stale(10.0)
+    assert tr.entries() == []
+```
+Oczekiwany wynik Task 7 po poprawce: `12 passed`.
+
+2. Task 10, `src/wsparcie_rozmowa/session.py`, w `_tick_loop` zaraz po pętli `for ch in CHANNELS:` dodaj linię:
+```python
+            self.transcript.finalize_stale(now)
+```
+
+### Poprawka D — SonioxTranscriber: granica sfinalizowanego audio i odporność (zmienia Task 5)
+
+1. Fragment audio przecinający granicę `final_audio_proc_ms` był w całości wysyłany ponownie po zerwaniu połączenia, co dublowało słowa. Wydziel zwalnianie bufora do metody i przycinaj fragment graniczny. W `soniox.py` dodaj import `from ..audio.types import BYTES_PER_SAMPLE, SAMPLE_RATE, AudioChunk` (zamiast samego `AudioChunk`), dodaj metodę w sekcji „bufor”:
+```python
+    def _release_finalized(self, done: float) -> None:
+        """Zwalnia audio sfinalizowane przez serwer; fragment na granicy jest przycinany."""
+        while self._inflight:
+            c = self._inflight[0]
+            if c.t_end <= done + 1e-6:
+                self._inflight.popleft()
+                continue
+            if c.t_start < done:
+                cut = int(round((done - c.t_start) * SAMPLE_RATE)) * BYTES_PER_SAMPLE
+                self._inflight[0] = AudioChunk(c.t_start + cut / (SAMPLE_RATE * BYTES_PER_SAMPLE), c.pcm[cut:])
+            break
+```
+a w `_receiver` zastąp blok `if resp.final_audio_s is not None and self._offset is not None: ...` przez:
+```python
+            if resp.final_audio_s is not None and self._offset is not None:
+                self._release_finalized(self._offset + resp.final_audio_s)
+```
+
+2. Niezrozumiała odpowiedź serwera nie może zabić transkrypcji. W `_receiver` zastąp linię `resp = parse_response(raw, self._offset or 0.0)` przez:
+```python
+            try:
+                resp = parse_response(raw, self._offset or 0.0)
+            except (ValueError, AttributeError, TypeError):
+                log.warning("Soniox: pominięto niezrozumiałą odpowiedź")
+                continue
+```
+
+3. Nieprzewidziany wyjątek nie może zostawić cichego, martwego zadania. W `_run`, po ostatnim `except (OSError, ConnectionClosed, RetryableSttError, asyncio.TimeoutError) ...` dodaj:
+```python
+            except Exception as e:
+                log.exception("Soniox: nieoczekiwany błąd")
+                self._on_event(SttStatus("error", f"Nieoczekiwany błąd transkrypcji: {e}"))
+                self._finished.set()
+                return
+```
+
+4. Testy dopisane w `tests/test_soniox.py` (dodaj `import pytest` na górze):
+```python
+async def garbage_then_echo(server, idx, ws):
+    await ws.send("to nie jest json")
+    await echo_words(server, idx, ws)
+
+
+async def test_malformed_response_is_skipped():
+    server = FakeSoniox([garbage_then_echo])
+    events = []
+    async with running(server) as url:
+        t = SonioxTranscriber("k", "pl", False, events.append, url=url)
+        await t.start()
+        t.send_audio(chunk(0))
+        await wait_for(lambda: len(finals(events)) == 1)
+        await t.stop(timeout=2)
+    assert len(server.configs) == 1
+    assert not any(isinstance(e, SttStatus) and e.state == "error" for e in events)
+
+
+async def test_endpoint_detection_flag_reaches_config():
+    server = FakeSoniox([echo_words])
+    async with running(server) as url:
+        t = SonioxTranscriber("k", "pl", True, lambda e: None, endpoint_detection=False, url=url)
+        await t.start()
+        await wait_for(lambda: len(server.configs) == 1)
+        await t.stop(timeout=2)
+    assert server.configs[0]["enable_endpoint_detection"] is False
+
+
+def test_release_finalized_trims_straddling_chunk():
+    t = SonioxTranscriber("k", "pl", False, lambda e: None, url="ws://127.0.0.1:9")
+    t._inflight.extend([chunk(0), chunk(1)])
+    t._release_finalized(0.15)
+    assert len(t._inflight) == 1
+    c = t._inflight[0]
+    assert c.t_start == pytest.approx(0.15)
+    assert c.duration == pytest.approx(0.05)
+```
+Oczekiwany wynik Task 5 po poprawkach: `7 passed`.
+
+### Poprawka E — dokładniejsze testy konwersji (zmienia Task 2)
+
+W `tests/test_convert.py`:
+- dodaj `import pytest` na górze;
+- w `test_chunk_duration_and_end` użyj `pytest.approx(0.1)` i `pytest.approx(1.1)`;
+- na końcu `test_stereo_48k_becomes_mono_16k` dodaj `assert abs(rms_level(out) - 0.3536) < 0.03`;
+- dopisz test:
+```python
+def test_mono_48k_becomes_16k():
+    d = Downmixer(in_rate=48_000, channels=1)
+    out = b"".join(d.process(_sine(48_000, 0.1).tobytes()) for _ in range(10))
+    assert 14_000 <= len(out) // 2 <= 16_000
+```
+Commit: `test(audio): dokładniejsze testy konwersji`

@@ -63,7 +63,7 @@ pyproject.toml              zależności zarządzane przez uv
 
 - Dwa źródła w `CaptureManager`: mikrofon (domyślne urządzenie wejściowe WASAPI = „Ja”) oraz loopback domyślnego urządzenia wyjściowego WASAPI (= „Rozmówcy”). Biblioteka: `PyAudioWPatch`.
 - Strumienie otwierane w natywnym formacie urządzenia; `Downmixer` zamienia je na PCM 16-bit, 16 kHz, mono (uśrednienie kanałów + strumieniowy resampling `soxr`). Fragmenty ~100 ms.
-- **`Pacer`** nadaje każdemu fragmentowi znacznik czasu na osi czasu sesji. Loopback WASAPI nie dostarcza danych w ciszy, więc gdy oś kanału opóźnia się względem zegara o > 0,3 s, `Pacer` dosypuje ciszę. Dzięki temu czasy z Soniox odpowiadają czasowi sesji w obu kanałach, a połączenie nie wygasa w ciszy.
+- **`Pacer`** nadaje każdemu fragmentowi znacznik czasu na osi czasu sesji. Loopback WASAPI nie dostarcza danych w ciszy, więc gdy kanał milczy od ≥ 0,4 s, a jego oś opóźnia się względem zegara o > 0,3 s, `Pacer` dosypuje ciszę. Spóźnione, ale płynące dane (np. mikrofon z opóźnieniem sterownika) nie są dopełniane, żeby cisza nie trafiła w środek mowy. Dzięki temu czasy z Soniox odpowiadają czasowi sesji w obu kanałach, a połączenie nie wygasa w ciszy.
 - Poziom sygnału (RMS) dla wskaźników w UI.
 - **Kontrola sprawności co ~1 s:** jeśli strumień przestał działać lub mikrofon nie dostarcza danych od 2 s (np. odłączone słuchawki), przechwyt jest restartowany na bieżących urządzeniach domyślnych. Przycisk „↻” w okienku wymusza restart ręcznie (np. gdy zmieniono domyślne urządzenie, a stare nadal jest podłączone — PortAudio nie wykrywa tego automatycznie).
 
@@ -98,16 +98,17 @@ class Transcriber(Protocol):
 
 ### 3.3 `stt/soniox`
 
-- WebSocket `wss://stt-rt.eu.soniox.com/transcribe-websocket`, autoryzacja nagłówkiem `Authorization: Bearer <klucz>`, model `stt-rt-v6`, `pcm_s16le` 16 kHz mono, `language_hints` = wybrany język (ścisłe), diaryzacja wg kanału, wykrywanie końca wypowiedzi (`<end>`).
+- WebSocket `wss://stt-rt.eu.soniox.com/transcribe-websocket`, autoryzacja nagłówkiem `Authorization: Bearer <klucz>`, model `stt-rt-v6`, `pcm_s16le` 16 kHz mono, `language_hints` = wybrany język (ścisłe), diaryzacja wg kanału. Wykrywanie końca wypowiedzi (`<end>`) konfigurowane per kanał: domyślnie włączone dla mikrofonu, wyłączone dla kanału rozmówców (wg dokumentacji Soniox pogarsza diaryzację) — do potwierdzenia testem A/B (sekcja 10).
 - Koniec strumienia: pusta ramka tekstowa; odczyt do odpowiedzi `finished`.
-- Bufor 30 s audio (wysłane-niesfinalizowane + niewysłane). Fragmenty potwierdzone przez `final_audio_proc_ms` są zwalniane. Po zerwaniu połączenia niesfinalizowane audio jest wysyłane ponownie na nowym połączeniu, a czasy przeliczane od początku tego audio.
+- Bufor 30 s audio (wysłane-niesfinalizowane + niewysłane). Fragmenty potwierdzone przez `final_audio_proc_ms` są zwalniane; fragment przecinający tę granicę jest przycinany, żeby po ponownym połączeniu nie dublować słów. Po zerwaniu połączenia niesfinalizowane audio jest wysyłane ponownie na nowym połączeniu, a czasy przeliczane od początku tego audio.
 - Ponowne łączenie z odstępem 1, 2, 4, 8, 10 s. Błędy 400/401/402/403 są krytyczne (bez ponawiania), pozostałe — ponawiane.
 - Przepełnienie bufora → jedno zbiorcze `SttGap` po odzyskaniu połączenia.
+- Niezrozumiała odpowiedź serwera jest pomijana (wpis w logu); nieprzewidziany wyjątek kończy transkrypcję kanału zdarzeniem `SttStatus("error")`, a nie cichą awarią.
 
 ### 3.4 `transcript/model`
 
 - **Wypowiedź (Utterance):** kanał (`mic`/`loopback`), etykieta mówcy, tekst ostateczny, tekst wstępny, `t_start`, `t_end`, `is_final`.
-- Wypowiedź tworzą kolejne tokeny ostateczne tego samego mówcy z tego samego kanału; nowa wypowiedź zaczyna się przy zmianie mówcy, przerwie ≥ 1,5 s lub `endpoint`.
+- Wypowiedź tworzą kolejne tokeny ostateczne tego samego mówcy z tego samego kanału; nowa wypowiedź zaczyna się przy zmianie mówcy, przerwie ≥ 1,5 s lub `endpoint`. Wypowiedź bez tekstu wstępnego, do której od 3 s nie przybyły tokeny, jest zamykana (potrzebne na kanale bez `<end>`).
 - Tekst wstępny jest zastępowany przy każdej aktualizacji; wypowiedzi otwarte (niesfinalizowane) są dostępne osobno dla UI.
 - Wypowiedzi z obu kanałów są sortowane po `t_start`.
 - Znacznik przerwy: `Gap(channel, t_start, t_end)`.
@@ -188,4 +189,5 @@ Podpowiedzi i integracja z Claude (część 2), podsumowanie (część 3), zmian
 - Czy Soniox przyjmuje dosyłanie zbuforowanego audio szybciej niż w czasie rzeczywistym (test `--szybko` w `scripts/test_soniox_plik.py`).
 - ~~Limit długości sesji~~ — ustalony: 300 minut audio na strumień; przekroczenie (413) obsługiwane jak zerwanie połączenia.
 - Jakość diaryzacji na kanale loopback (mieszany dźwięk kilku osób z kompresją komunikatora).
+- Test A/B wykrywania końca wypowiedzi na kanale rozmówców (`--diaryzacja --endpoint off` vs `on`): rozróżnianie mówców i opóźnienie zamykania wypowiedzi.
 - Umowa powierzenia przetwarzania danych (DPA) Soniox.
