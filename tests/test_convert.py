@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 from wsparcie_rozmowa.audio.convert import Downmixer, rms_level
 from wsparcie_rozmowa.audio.types import AudioChunk
@@ -11,8 +12,8 @@ def _sine(rate, seconds, freq=440.0, amp=16384):
 
 def test_chunk_duration_and_end():
     c = AudioChunk(1.0, bytes(3200))
-    assert c.duration == 0.1
-    assert c.t_end == 1.1
+    assert c.duration == pytest.approx(0.1)
+    assert c.t_end == pytest.approx(1.1)
 
 
 def test_stereo_48k_becomes_mono_16k():
@@ -25,6 +26,7 @@ def test_stereo_48k_becomes_mono_16k():
         out += d.process(part.tobytes())
     n = len(out) // 2
     assert 14_000 <= n <= 16_000
+    assert abs(rms_level(out) - 0.3536) < 0.03
 
 
 def test_16k_mono_passes_through_unchanged():
@@ -47,3 +49,9 @@ def test_rms_level():
     assert rms_level(b"") == 0.0
     assert rms_level(np.zeros(1600, dtype=np.int16).tobytes()) == 0.0
     assert abs(rms_level(_sine(16_000, 0.1).tobytes()) - 0.3536) < 0.01
+
+
+def test_mono_48k_becomes_16k():
+    d = Downmixer(in_rate=48_000, channels=1)
+    out = b"".join(d.process(_sine(48_000, 0.1).tobytes()) for _ in range(10))
+    assert 14_000 <= len(out) // 2 <= 16_000
