@@ -3407,3 +3407,66 @@ def test_mono_48k_becomes_16k():
     assert 14_000 <= len(out) // 2 <= 16_000
 ```
 Commit: `test(audio): dokładniejsze testy konwersji`
+
+### Poprawka F — po przeglądzie zadania 5 (DO ZROBIENIA; zmienia `stt/soniox.py`, `stt/base.py`, `tests/test_soniox.py`, Task 14)
+
+Stan: zadanie 5 wdrożone (commit 2cd41be, 26 testów przechodzi). Przegląd Opus: **DO POPRAWY**. Poniższe poprawki zostały sprawdzone przez recenzenta na kopii kodu (26/26 testów, każdy błąd znika). Każdą wprowadź z testem.
+
+1. **(krytyczne) Zerwanie w trakcie handshake = błąd krytyczny zamiast ponawiania.** `websockets` rzuca wtedy `InvalidMessage` (podklasa `InvalidHandshake`, nie `OSError`) → trafia do `except Exception` → `SttStatus("error")` → okno zatrzymuje sesję z komunikatem o kluczu API. Narusza spec. 5. Poprawka: import `InvalidHandshake`; `except InvalidStatus` zostaje PRZED nim; w krotce ponawianych wyjątków dodaj `InvalidHandshake`:
+```python
+from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidStatus
+...
+            except (OSError, ConnectionClosed, InvalidHandshake, RetryableSttError, asyncio.TimeoutError) as e:
+```
+Test: serwer `asyncio.start_server`, który od razu zamyka połączenie, `backoff=(0.01,)`; po 0,3 s ≥ 2 próby połączenia i brak statusu `error`.
+
+2. **Backoff nie rośnie przy błędzie JSON po połączeniu** (np. 503): `self._attempt = 0` zeruje się w `_session` zaraz po wysłaniu konfiguracji → łączenie co 1 s bez końca, status miga. Poprawka: usuń zerowanie z `_session`; w `_receiver` po sprawdzeniu `error_code` dodaj `self._attempt = 0  # serwer przyjął strumień`. Test: serwer odsyłający błąd 503 JSON, `backoff=(0.2, 0.4, 0.8)` → rosnące odstępy między próbami.
+
+3. **Wolny stop i późne wykrywanie martwego połączenia** (domyślne `close_timeout=10`, `ping_interval=20`, `ping_timeout=20`; `stop(timeout=1)` trwał 11 s; połączenie półotwarte wykrywane po 20–40 s, więcej niż bufor 30 s). Poprawka:
+```python
+        async with connect(self._url, additional_headers=headers, open_timeout=10,
+                           ping_interval=5, ping_timeout=10, close_timeout=2) as ws:
+```
+
+4. **Nieoczekiwane `finished` kończy transkrypcję po cichu.** W `_receiver`:
+```python
+            if resp.finished:
+                self._inflight.clear()
+                if not self._closing:
+                    raise RetryableSttError("Soniox zakończył strumień bez żądania")
+                self._finished.set()
+                return
+```
+
+5. **Stop w trakcie backoffu czeka do końca backoffu** (do 10 s, bufor przepada). Dodaj `self._stop_requested = asyncio.Event()` w `__init__`, `self._stop_requested.set()` w `stop()`, a w `_run` zamiast `await asyncio.sleep(delay)`:
+```python
+            if self._closing:
+                await asyncio.sleep(delay)
+            else:
+                with suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self._stop_requested.wait(), delay)
+```
+
+6. **Nadawca zdejmuje fragment z `_pending` po `await ws.send`** — `_trim_buffer` może w tym czasie zdjąć ten sam fragment i `popleft()` usunie następny (utrata bez `SttGap`, przesunięcie czasów). Poprawka w `_sender`:
+```python
+                chunk = self._pending.popleft()
+                if self._offset is None:
+                    self._offset = chunk.t_start
+                self._inflight.append(chunk)
+                await ws.send(chunk.pcm)
+```
+
+7. **`_note_dropped` skleja rozłączne przedziały** (jeden `SttGap` mógłby objąć poprawnie przetranskrybowane audio). Na początku `_note_dropped`:
+```python
+        if self._dropped is not None and t_start > self._dropped[1] + 1e-6:
+            self._flush_dropped()  # nieciągły epizod - nie scalać
+```
+W Task 14 sprawdzić, czy Soniox przesuwa `final_audio_proc_ms` w ciszy.
+
+8. **`stop()` czeka na `_finished`, a nie na zadanie** — wyjątek z `on_event` poza `try` w `_run` zabija zadanie bez `_finished`, `stop()` czeka pełny limit, potem rzuca wyjątek dalej (Session nie domknie plików). Poprawka: w `stop()` `done, _ = await asyncio.wait({self._task}, timeout=timeout)`; pusty `done` → ścieżka limitu czasu (jak dotąd); w `finally` przy `await self._task` łap też `Exception` z `log.exception(...)`. Jeśli `_finished` przestanie być potrzebne — usuń je.
+
+9. **Testy:** w `test_invalid_key_is_fatal_and_not_retried` dodaj `await asyncio.sleep(0.1)` przed `stop()` (inaczej może przejść mimo ponawiania). Dopisz testy: ponawianie po błędzie JSON 503 ze wzrostem backoffu (pkt 2); HTTP 401 przy handshake (`InvalidStatus`) → błąd krytyczny; ścieżka limitu czasu w `stop()` wysyłająca `SttGap`; `SttGap` wysyłany po ponownym połączeniu (bez ręcznego `_flush_dropped`); przypadek z pkt 1.
+
+10. **Dokumentacja i Task 14:** w docstringu `Transcriber.send_audio` (`stt/base.py`) dopisz, że metodę wolno wołać tylko z wątku pętli zdarzeń. Dodaj w `SonioxTranscriber` właściwość `buffered_seconds` (suma długości `_inflight` + `_pending`). W Task 14 (`scripts/test_soniox_plik.py`) przy `--szybko` zamiast `sleep(0)` dawkuj według bufora: `while transcriber.buffered_seconds > 10: await asyncio.sleep(0.05)` — inaczej plik > 30 s przepełni lokalny bufor i test pokaże `SttGap` zamiast zachowania Soniox.
+
+Po wdrożeniu: przegląd Opus samej poprawki F, potem zadania 6–7.
