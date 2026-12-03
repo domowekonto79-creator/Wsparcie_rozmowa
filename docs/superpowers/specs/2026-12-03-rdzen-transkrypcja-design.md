@@ -1,7 +1,7 @@
 # Wsparcie rozmowy — część 1: rdzeń (przechwyt audio + transkrypcja na żywo)
 
 Data: 2026-12-03
-Status: projekt zaakceptowany w rozmowie, do przeglądu przez użytkownika
+Status: zaakceptowany; uzupełniony przy planowaniu implementacji (sekcje 3, 5, 9, 10)
 
 ## 1. Kontekst i cel całego projektu
 
@@ -26,7 +26,7 @@ Rdzeń musi być zaprojektowany tak, by części 2 i 3 były osobnymi modułami 
 | Słuchawki | Użytkownik zawsze używa słuchawek → brak usuwania echa |
 | Przetwarzanie danych | Wyłącznie w UE (RODO) |
 | Transkrypcja | Soniox, region UE (transkrypcja strumieniowa, PL/EN, diaryzacja na żywo) |
-| Model językowy (części 2–3) | Claude przez AWS Bedrock, profil `eu.anthropic.claude-opus-5-5` wywoływany z `eu-central-1` (API Anthropic nie ma regionu UE) |
+| Model językowy (części 2–3) | Claude przez AWS Bedrock, profil `eu.anthropic.claude-opus-5-5` wywoływany z `eu-central-1` (API Anthropic nie ma regionu UE); profil UE jest o 10% droższy od globalnego — zaakceptowane |
 | Sprzęt użytkownika | i5-1145G7, Intel Iris Xe, 16 GB RAM — brak GPU NVIDIA, więc transkrypcja lokalna odpada |
 | Język programowania | Python 3.12, interfejs PySide6 |
 
@@ -36,117 +36,132 @@ Jeden proces Pythona. Pętla zdarzeń Qt zintegrowana z asyncio przez `qasync`. 
 
 ```
 src/wsparcie_rozmowa/
-├─ audio/capture.py      przechwyt: mikrofon + loopback WASAPI
-├─ stt/base.py           interfejs Transcriber + typy zdarzeń
-├─ stt/soniox.py         implementacja Soniox
-├─ stt/fake.py           atrapa do testów i pracy bez klucza
-├─ transcript/model.py   transkrypt — wspólne dane, publikuje zmiany
-├─ storage/writer.py     przyrostowy zapis na dysk
-├─ ui/overlay.py         okienko zawsze na wierzchu
-├─ ui/settings.py        okno ustawień (klucz API, folder zapisu)
-├─ config.py             ustawienia + klucze (keyring)
-└─ app.py                orkiestracja sesji
+├─ audio/types.py           AudioChunk, CaptureError, stałe formatu
+├─ audio/convert.py         downmix + resampling do 16 kHz mono, poziom RMS
+├─ audio/pacer.py           oś czasu kanału + dosypywanie ciszy
+├─ audio/capture.py         przechwyt: mikrofon + loopback WASAPI
+├─ audio/null.py            atrapa przechwytu (tryb demo)
+├─ stt/base.py              interfejs Transcriber + typy zdarzeń
+├─ stt/soniox_protocol.py   format wiadomości Soniox (czyste funkcje)
+├─ stt/soniox.py            połączenie z Soniox, bufor, ponowne łączenie
+├─ stt/fake.py              atrapa transkrypcji (tryb demo)
+├─ transcript/model.py      transkrypt — wspólne dane, publikuje zmiany
+├─ storage/writer.py        przyrostowy zapis na dysk
+├─ session.py               sesja rozmowy: spina audio, transkrypcję, transkrypt i zapis
+├─ config.py                ustawienia + klucze (keyring)
+├─ ui/render.py             transkrypt → HTML (czyste funkcje)
+├─ ui/dialogs.py            okna modalne zgodne z qasync
+├─ ui/settings.py           okno ustawień
+├─ ui/overlay.py            okienko zawsze na wierzchu
+└─ app.py                   punkt startowy, tryb --demo
 tests/
-pyproject.toml           zależności zarządzane przez uv
+scripts/                    ręczne testy: audio, Soniox
+pyproject.toml              zależności zarządzane przez uv
 ```
 
-### 3.1 `audio/capture`
+### 3.1 `audio`
 
-- Dwa źródła: **MicrophoneSource** (domyślne urządzenie wejściowe = „Ja”) oraz **LoopbackSource** (loopback WASAPI domyślnego urządzenia wyjściowego = „Rozmówcy”).
-- Biblioteka: `PyAudioWPatch` (PortAudio z obsługą loopback WASAPI).
-- Normalizacja do wspólnego formatu: PCM 16-bit, 16 kHz, mono (downmix + resampling, np. `soxr`/`numpy`).
-- Wyjście: kawałki ~100 ms wraz ze znacznikiem czasu przechwytu (zegar monotoniczny względem startu sesji).
-- Udostępnia bieżący poziom sygnału (RMS) dla wskaźników w UI.
-- Wykrywa błąd urządzenia (odłączenie, zmiana domyślnego) i otwiera ponownie bieżące urządzenie domyślne.
+- Dwa źródła w `CaptureManager`: mikrofon (domyślne urządzenie wejściowe WASAPI = „Ja”) oraz loopback domyślnego urządzenia wyjściowego WASAPI (= „Rozmówcy”). Biblioteka: `PyAudioWPatch`.
+- Strumienie otwierane w natywnym formacie urządzenia; `Downmixer` zamienia je na PCM 16-bit, 16 kHz, mono (uśrednienie kanałów + strumieniowy resampling `soxr`). Fragmenty ~100 ms.
+- **`Pacer`** nadaje każdemu fragmentowi znacznik czasu na osi czasu sesji. Loopback WASAPI nie dostarcza danych w ciszy, więc gdy oś kanału opóźnia się względem zegara o > 0,3 s, `Pacer` dosypuje ciszę. Dzięki temu czasy z Soniox odpowiadają czasowi sesji w obu kanałach, a połączenie nie wygasa w ciszy.
+- Poziom sygnału (RMS) dla wskaźników w UI.
+- **Kontrola sprawności co ~1 s:** jeśli strumień przestał działać lub mikrofon nie dostarcza danych od 2 s (np. odłączone słuchawki), przechwyt jest restartowany na bieżących urządzeniach domyślnych. Przycisk „↻” w okienku wymusza restart ręcznie (np. gdy zmieniono domyślne urządzenie, a stare nadal jest podłączone — PortAudio nie wykrywa tego automatycznie).
 
 ### 3.2 `stt` — interfejs transkrypcji
 
 ```python
-class Transcriber(Protocol):
-    async def start(self, language: Literal["pl", "en"], diarization: bool) -> None: ...
-    async def send_audio(self, chunk: AudioChunk) -> None: ...
-    async def stop(self) -> None: ...          # czeka na finalizację ostatnich fragmentów
-    def events(self) -> AsyncIterator[SttEvent]: ...
-
-@dataclass
-class SttEvent:
-    kind: Literal["partial", "final", "status", "error"]
+@dataclass(frozen=True)
+class Token:            # fragment tekstu z czasem na osi sesji
     text: str
-    speaker: str | None      # id mówcy od dostawcy (tylko przy diaryzacji)
-    t_start: float           # sekundy od startu sesji
+    t_start: float
     t_end: float
+    speaker: str | None = None
+
+@dataclass(frozen=True)
+class SttUpdate:        # jedna odpowiedź dostawcy
+    final: tuple[Token, ...] = ()    # nowe tokeny ostateczne (dopisywane)
+    partial: tuple[Token, ...] = ()  # bieżący ogon wstępny (zastępowany)
+    endpoint: bool = False           # koniec wypowiedzi
+
+SttStatus(state: connecting|connected|reconnecting|stopped|error, message)
+SttGap(t_start, t_end)               # utracone audio
+
+class Transcriber(Protocol):
+    async def start(self) -> None: ...
+    def send_audio(self, chunk: AudioChunk) -> None: ...
+    async def stop(self, timeout: float = 10.0) -> None: ...
 ```
 
-- Każde źródło audio ma osobną instancję `Transcriber` (osobne połączenie z dostawcą).
-- Kanał mikrofonu: `diarization=False`, wszystkie wypowiedzi to „Ja”.
-- Kanał loopback: `diarization=True`; id mówców dostawcy mapowane na „Rozmówca 1”, „Rozmówca 2”… w kolejności pierwszego pojawienia się.
+- Zdarzenia przekazywane wywołaniem zwrotnym `on_event` podanym przy tworzeniu.
+- Każde źródło audio ma osobną instancję `Transcriber`. Kanał mikrofonu: bez diaryzacji, wszystko to „Ja”. Kanał loopback: z diaryzacją; id mówców mapowane na „Rozmówca 1”, „Rozmówca 2”… w kolejności pierwszego pojawienia się.
 - Reszta aplikacji zna tylko ten interfejs — zmiana dostawcy = nowa implementacja w `stt/`.
 
 ### 3.3 `stt/soniox`
 
-- Połączenie strumieniowe (WebSocket / oficjalne SDK Python) z endpointem regionu UE.
-- Konfiguracja: wskazówka języka (`pl` lub `en`), diaryzacja wg parametru, wykrywanie końca wypowiedzi.
-- Przeliczanie czasów tokenów dostawcy na czas sesji (offset startu połączenia).
-- Ponowne łączenie z wykładniczym odstępem; bufor pierścieniowy 30 s audio w pamięci wysyłany po odzyskaniu połączenia.
+- WebSocket `wss://stt-rt.eu.soniox.com/transcribe-websocket`, autoryzacja nagłówkiem `Authorization: Bearer <klucz>`, model `stt-rt-v6`, `pcm_s16le` 16 kHz mono, `language_hints` = wybrany język (ścisłe), diaryzacja wg kanału, wykrywanie końca wypowiedzi (`<end>`).
+- Koniec strumienia: pusta ramka tekstowa; odczyt do odpowiedzi `finished`.
+- Bufor 30 s audio (wysłane-niesfinalizowane + niewysłane). Fragmenty potwierdzone przez `final_audio_proc_ms` są zwalniane. Po zerwaniu połączenia niesfinalizowane audio jest wysyłane ponownie na nowym połączeniu, a czasy przeliczane od początku tego audio.
+- Ponowne łączenie z odstępem 1, 2, 4, 8, 10 s. Błędy 400/401/402/403 są krytyczne (bez ponawiania), pozostałe — ponawiane.
+- Przepełnienie bufora → jedno zbiorcze `SttGap` po odzyskaniu połączenia.
 
 ### 3.4 `transcript/model`
 
-- **Wypowiedź (Utterance):** kanał (`mic`/`loopback`), etykieta mówcy, tekst, `t_start`, `t_end`, `is_final`.
-- Wypowiedź tworzą kolejne tokeny tego samego mówcy z tego samego kanału; nowa wypowiedź zaczyna się przy zmianie mówcy, przerwie ≥ 1,5 s lub sygnale końca wypowiedzi od dostawcy.
-- Tekst wstępny (`partial`) danej wypowiedzi jest zastępowany kolejnymi wersjami, aż do wersji ostatecznej.
+- **Wypowiedź (Utterance):** kanał (`mic`/`loopback`), etykieta mówcy, tekst ostateczny, tekst wstępny, `t_start`, `t_end`, `is_final`.
+- Wypowiedź tworzą kolejne tokeny ostateczne tego samego mówcy z tego samego kanału; nowa wypowiedź zaczyna się przy zmianie mówcy, przerwie ≥ 1,5 s lub `endpoint`.
+- Tekst wstępny jest zastępowany przy każdej aktualizacji; wypowiedzi otwarte (niesfinalizowane) są dostępne osobno dla UI.
 - Wypowiedzi z obu kanałów są sortowane po `t_start`.
-- Znacznik przerwy: `Gap(t_start, t_end, channel)` gdy audio zostało utracone.
-- Publikuje zdarzenia `utterance_updated` i `utterance_finalized` — subskrybują je UI, zapis oraz (w przyszłości) moduły części 2 i 3.
+- Znacznik przerwy: `Gap(channel, t_start, t_end)`.
+- Publikuje zdarzenia: wpis sfinalizowany (dla zapisu i przyszłych modułów części 2 i 3) oraz zmiana (dla UI).
 
 ### 3.5 `storage/writer`
 
-Folder sesji: `Dokumenty\Wsparcie_rozmowa\RRRR-MM-DD_GGMM\` (folder bazowy konfigurowalny).
+Folder sesji: `Dokumenty\Wsparcie_rozmowa\RRRR-MM-DD_GGMM\` (folder bazowy konfigurowalny; przy kolizji nazwy dopisywany sufiks `_2`, `_3`…).
 
-- `transkrypt.md` — do czytania; nagłówek (data, język, czas trwania uzupełniany przy Stop), linie `**[12:31] Rozmówca 1:** tekst`.
-- `transkrypt.jsonl` — jedna linia JSON na każdą ostateczną wypowiedź lub przerwę: `{"type": "utterance", "t_start", "t_end", "channel", "speaker", "text"}`; wejście dla części 3.
+- `transkrypt.md` — do czytania; nagłówek (data, język, czas trwania przy Stop), linie `**[mm:ss] Rozmówca 1:** tekst`. Dopisywany na bieżąco; przy Stop przepisywany w kolejności czasowej.
+- `transkrypt.jsonl` — jedna linia JSON na wpis: `{"type": "utterance", "t_start", "t_end", "channel", "speaker", "text"}` lub `{"type": "gap", ...}`; wejście dla części 3.
 - `meta.json` — start sesji, język, dostawca transkrypcji, wersja aplikacji, czas trwania.
-- Dopisywanie po każdej ostatecznej wypowiedzi z `flush` — awaria nie traci zapisanych wypowiedzi.
+- Zapis z `flush` po każdym wpisie — awaria aplikacji nie traci zapisanych wypowiedzi.
 
 ### 3.6 `config`
 
-- Ustawienia w `%APPDATA%\Wsparcie_rozmowa\config.json`: domyślny język, folder zapisu, położenie i rozmiar okna, flaga „nie przypominaj o słuchawkach”.
+- Ustawienia w `%APPDATA%\Wsparcie_rozmowa\config.json`: domyślny język, folder zapisu, położenie i rozmiar okna, flaga przypomnienia o słuchawkach.
 - Klucze API wyłącznie w Menedżerze poświadczeń Windows przez `keyring` — nigdy w plikach.
 
-### 3.7 `ui/overlay`
+### 3.7 `ui`
 
-Małe okno PySide6 zawsze na wierzchu, z możliwością zmiany rozmiaru, zapamiętuje położenie i rozmiar.
+Małe okno PySide6 zawsze na wierzchu, z możliwością zmiany rozmiaru, zapamiętuje położenie i rozmiar. Jasny schemat kolorów wymuszony (czytelność niezależnie od motywu Windows).
 
-- **Pasek sterowania:** Start/Stop, przełącznik PL/EN (zablokowany w trakcie sesji), wskaźniki poziomu mikrofonu i słuchawek, czas sesji, status połączenia.
-- **Transkrypt:** każdy mówca ma swój kolor, wypowiedzi „Ja” wyróżnione tłem, tekst wstępny szary kursywą. Automatyczne przewijanie; wstrzymane, gdy użytkownik przewinie w górę, wznowione po powrocie na dół.
-- **Stopka:** ścieżka folderu zapisu; po Stop — link otwierający folder.
+- **Pasek sterowania:** Start/Stop, wybór PL/EN (zablokowany w trakcie sesji), wskaźniki poziomu mikrofonu i słuchawek, czas sesji, „↻” (restart urządzeń audio), „⚙” (ustawienia).
+- **Status:** stan połączenia z transkrypcją i ewentualne problemy z audio.
+- **Transkrypt:** każdy mówca ma swój kolor, wypowiedzi „Ja” wyróżnione tłem, tekst wstępny szary kursywą. Odświeżanie co 200 ms; wyświetlane ostatnie 300 wpisów (starsze w pliku). Automatyczne przewijanie wstrzymane, gdy użytkownik przewinie w górę.
+- **Stopka:** ścieżka zapisu; po Stop — link otwierający folder.
+- Okna modalne otwierane bez zagnieżdżonej pętli zdarzeń (`dialog.open()` + oczekiwanie na wynik), żeby nie kolidowały z qasync.
 
 ## 4. Przebieg sesji
 
 1. Użytkownik wybiera język i klika Start.
-2. Sprawdzenie: klucz Soniox w keyring, dostępność mikrofonu i wyjścia audio. Przy pierwszym uruchomieniu przypomnienie o słuchawkach (z opcją wyłączenia).
-3. Utworzenie folderu sesji, otwarcie dwóch połączeń Soniox, start przechwytu.
-4. W trakcie: audio → `Transcriber` → `SttEvent` → `Transcript` → UI i zapis.
-5. Stop: zatrzymanie przechwytu → finalizacja obu połączeń (czekanie na ostatnie fragmenty, limit 10 s) → domknięcie plików i `meta.json` → link do folderu.
+2. Sprawdzenie klucza Soniox; przy włączonej opcji — przypomnienie o słuchawkach (z „Nie pokazuj ponownie”).
+3. Utworzenie folderu sesji i plików, uruchomienie dwóch połączeń Soniox, start przechwytu. Błąd na tym etapie → komunikat i sprzątanie (połączenia zamknięte, pliki domknięte).
+4. W trakcie: audio → `Pacer` → `Transcriber` → zdarzenia → `Transcript` → UI i zapis.
+5. Stop: zatrzymanie przechwytu → finalizacja obu połączeń (limit 10 s) → domknięcie plików i `meta.json` → link do folderu.
 
 ## 5. Obsługa błędów
 
 | Sytuacja | Zachowanie |
 |---|---|
-| Zerwane połączenie z Soniox | Status „Łączenie ponownie…”, ponawianie z odstępem wykładniczym; do 30 s audio buforowane i dosyłane; dłuższa przerwa → znacznik `[przerwa w transkrypcji GG:MM–GG:MM]` w transkrypcie |
-| Odłączone/zmienione urządzenie audio | Ponowne otwarcie bieżącego urządzenia domyślnego, komunikat w pasku stanu |
-| Brak/nieprawidłowy klucz API | Czytelny komunikat + okno ustawień |
+| Zerwane połączenie z Soniox | Status „Łączenie z usługą transkrypcji…”, ponawianie z odstępem; niesfinalizowane audio wysyłane ponownie; przepełnienie bufora 30 s → znacznik `[przerwa w transkrypcji (kanał) mm:ss–mm:ss]` |
+| Błąd krytyczny Soniox (zły klucz, brak środków, brak dostępu) | Sesja zatrzymana, komunikat z treścią błędu i wskazówką sprawdzenia klucza / dostępu do regionu UE |
+| Odłączone urządzenie audio | Automatyczny restart przechwytu na bieżących urządzeniach domyślnych; komunikat w statusie, jeśli się nie uda (ponawiane co ~1 s) |
+| Zmienione urządzenie domyślne (stare nadal podłączone) | Przycisk „↻” |
+| Brak klucza API | Komunikat + okno ustawień |
 | Awaria aplikacji | Transkrypt zachowany do ostatniej ostatecznej wypowiedzi |
-| Diagnostyka | Log w `%LOCALAPPDATA%\Wsparcie_rozmowa\logs` — tylko zdarzenia techniczne, **bez treści rozmów** |
+| Diagnostyka | Log w `%LOCALAPPDATA%\Wsparcie_rozmowa\Logs\app.log` (rotacja 3 × 1 MB) — tylko zdarzenia techniczne, **bez treści rozmów** |
 
 ## 6. Testy
 
-- **Automatyczne (pytest), bez sieci i kosztów:**
-  - `transcript`: składanie wypowiedzi z tokenów, zastępowanie tekstu wstępnego, kolejność między kanałami, znaczniki przerw;
-  - `storage`: format plików, zapis przyrostowy;
-  - `audio`: downmix i resampling na syntetycznych sygnałach (sinus, cisza);
-  - `stt/soniox`: parsowanie odpowiedzi na nagranych przykładowych wiadomościach serwera, przeliczanie czasów, logika ponownego łączenia z atrapą serwera.
-- **Atrapa `stt/fake`:** odtwarza scenariusz rozmowy — pozwala uruchomić całą aplikację bez klucza i kosztów.
-- **Ręczny test z prawdziwym Soniox:** testowe nagranie PL (plik WAV) przepuszczone przez API — ocena jakości i opóźnień.
+- **Automatyczne (pytest), bez sieci zewnętrznej i kosztów:** konwersja audio, `Pacer`, protokół Soniox, `SonioxTranscriber` z lokalnym serwerem udającym Soniox (strumień, zły klucz, ponowne łączenie, przepełnienie bufora), atrapa transkrypcji, transkrypt, zapis, ustawienia i klucze (keyring w pamięci), sesja z atrapami, renderowanie HTML, utworzenie okna (offscreen).
+- **Tryb `--demo`:** cała aplikacja z atrapami przechwytu i transkrypcji — bez klucza i kosztów.
+- **Ręczne:** `scripts/sprawdz_audio.py` (nagranie obu kanałów do WAV), `scripts/test_soniox_plik.py` (plik WAV przez Soniox UE: jakość, opóźnienia, diaryzacja).
 - **Test akceptacyjny:** prawdziwa rozmowa w Teams z 2–3 osobami.
 
 ## 7. Kryteria ukończenia części 1
@@ -159,18 +174,18 @@ Małe okno PySide6 zawsze na wierzchu, z możliwością zmiany rozmiaru, zapami�
 
 ## 8. Poza zakresem części 1
 
-Podpowiedzi i integracja z Claude (część 2), podsumowanie (część 3), zmiana nazw mówców na imiona, globalne skróty klawiszowe, przezroczystość okna, automatyczne wykrywanie spotkania, usuwanie echa, przełączanie języka w trakcie, pakowanie do `.exe`.
+Podpowiedzi i integracja z Claude (część 2), podsumowanie (część 3), zmiana nazw mówców na imiona, globalne skróty klawiszowe, przezroczystość okna, automatyczne wykrywanie spotkania, automatyczne wykrywanie zmiany urządzenia domyślnego (bez odłączenia), usuwanie echa, przełączanie języka w trakcie, pakowanie do `.exe`.
 
 ## 9. Uruchamianie i przygotowanie
 
-- Uruchamianie z kodu źródłowego: `uv run wsparcie-rozmowa`, skrót `.bat` na pulpicie.
-- Użytkownik zakłada konto Soniox, wybiera region UE i generuje klucz API; klucz wpisuje w oknie ustawień aplikacji.
+- Uruchamianie z kodu źródłowego: `uv run wsparcie-rozmowa` (tryb demo: `--demo`), skrót `uruchom.bat`.
+- Użytkownik w konsoli Soniox: zamawia dostęp do regionu UE (Security & compliance → Region access; wymaga akceptacji Soniox), tworzy projekt w regionie UE, generuje klucz API i wpisuje go w ustawieniach aplikacji.
 - Konto AWS (Bedrock) potrzebne dopiero w części 2.
 
 ## 10. Do zweryfikowania na początku implementacji
 
-- Dokładny endpoint UE Soniox i sposób wyboru regionu (dokumentacja data residency).
-- Czy Soniox przyjmuje dosyłanie zbuforowanego audio szybciej niż w czasie rzeczywistym; jeśli nie — dosyłanie w tempie rzeczywistym.
-- Ewentualne limity długości jednej sesji strumieniowej Soniox (jeśli istnieją — przezroczysta rotacja połączenia).
+- ~~Endpoint UE Soniox~~ — ustalony: `stt-rt.eu.soniox.com`, region wybierany na poziomie projektu (klucz projektu UE).
+- Czy Soniox przyjmuje dosyłanie zbuforowanego audio szybciej niż w czasie rzeczywistym (test `--szybko` w `scripts/test_soniox_plik.py`).
+- ~~Limit długości sesji~~ — ustalony: 300 minut audio na strumień; przekroczenie (413) obsługiwane jak zerwanie połączenia.
 - Jakość diaryzacji na kanale loopback (mieszany dźwięk kilku osób z kompresją komunikatora).
 - Umowa powierzenia przetwarzania danych (DPA) Soniox.
