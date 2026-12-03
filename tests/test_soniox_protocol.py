@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from wsparcie_rozmowa.stt.soniox_protocol import build_config, parse_response
 
 
@@ -27,7 +29,9 @@ def test_parse_splits_final_and_partial_and_applies_offset():
         "total_audio_proc_ms": 700,
     })
     r = parse_response(raw, offset=10.0)
-    assert [(t.text, t.t_start, t.t_end, t.speaker) for t in r.update.final] == [("Dzień", 10.1, 10.4, "1")]
+    [final] = r.update.final
+    assert (final.text, final.speaker) == ("Dzień", "1")
+    assert (final.t_start, final.t_end) == pytest.approx((10.1, 10.4))
     assert [t.text for t in r.update.partial] == [" dobry"]
     assert r.final_audio_s == 0.4
     assert not r.update.endpoint
@@ -55,3 +59,8 @@ def test_finished_and_error():
     assert parse_response(json.dumps({"tokens": [], "finished": True}), 0.0).finished
     e = parse_response(json.dumps({"tokens": [], "error_code": 401, "error_message": "bad key"}), 0.0)
     assert (e.error_code, e.error_message) == (401, "bad key")
+
+
+def test_build_config_can_disable_endpoint_detection():
+    cfg = json.loads(build_config("pl", diarization=True, endpoint_detection=False))
+    assert cfg["enable_endpoint_detection"] is False

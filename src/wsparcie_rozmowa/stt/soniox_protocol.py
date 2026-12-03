@@ -10,7 +10,7 @@ END_TOKEN = "<end>"
 FIN_TOKEN = "<fin>"
 
 
-def build_config(language: str, diarization: bool) -> str:
+def build_config(language: str, diarization: bool, endpoint_detection: bool = True) -> str:
     return json.dumps({
         "model": MODEL,
         "audio_format": "pcm_s16le",
@@ -19,7 +19,7 @@ def build_config(language: str, diarization: bool) -> str:
         "language_hints": [language],
         "language_hints_strict": True,
         "enable_speaker_diarization": diarization,
-        "enable_endpoint_detection": True,
+        "enable_endpoint_detection": endpoint_detection,
     })
 
 
