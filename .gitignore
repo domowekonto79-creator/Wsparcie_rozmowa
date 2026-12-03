@@ -1,0 +1,25 @@
+# System
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Sekrety
+.env
+.env.*
+*.key
+*.pem
+
+# Edytory
+.vscode/
+.idea/
+
+# Claude Code (lokalne ustawienia)
+.claude/settings.local.json
+
+# Zależności / build
+node_modules/
+__pycache__/
+*.pyc
+.venv/
+dist/
+build/
