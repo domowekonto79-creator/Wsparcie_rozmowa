@@ -1,0 +1,111 @@
+import logging
+import time
+from typing import Callable
+
+import pyaudiowpatch as pyaudio
+
+from .convert import Downmixer
+from .types import CaptureError
+
+log = logging.getLogger(__name__)
+
+OnPcm = Callable[[bytes], None]
+MIC_SILENCE_LIMIT = 2.0  # s - mikrofon zawsze dostarcza dane; brak = urządzenie padło
+
+
+class CaptureManager:
+    """Przechwytuje mikrofon (Ja) i loopback domyślnego wyjścia (rozmówcy) przez WASAPI.
+
+    Wywołania zwrotne dostają PCM 16 kHz mono i działają w wątkach PortAudio.
+    """
+
+    def __init__(self, on_mic: OnPcm, on_loopback: OnPcm) -> None:
+        self._on_mic = on_mic
+        self._on_loopback = on_loopback
+        self._pa: pyaudio.PyAudio | None = None
+        self._streams: list = []
+        self._last_mic = 0.0
+        self.mic_name = ""
+        self.loopback_name = ""
+
+    def start(self) -> None:
+        self._pa = pyaudio.PyAudio()
+        try:
+            try:
+                wasapi = self._pa.get_host_api_info_by_type(pyaudio.paWASAPI)
+            except OSError as e:
+                raise CaptureError("Interfejs dźwięku WASAPI jest niedostępny") from e
+            if wasapi["defaultInputDevice"] < 0:
+                raise CaptureError("Nie znaleziono mikrofonu")
+            mic = self._pa.get_device_info_by_index(wasapi["defaultInputDevice"])
+            try:
+                loopback = self._pa.get_default_wasapi_loopback()
+            except (OSError, LookupError) as e:
+                raise CaptureError("Nie znaleziono urządzenia wyjściowego (słuchawek)") from e
+            if not loopback:
+                raise CaptureError("Nie znaleziono urządzenia wyjściowego (słuchawek)")
+            self.mic_name = mic["name"]
+            self.loopback_name = loopback["name"]
+            self._last_mic = time.monotonic()
+            self._streams = [
+                self._open(mic, self._on_mic, is_mic=True),
+                self._open(loopback, self._on_loopback, is_mic=False),
+            ]
+        except CaptureError:
+            self.stop()
+            raise
+        except OSError as e:
+            self.stop()
+            raise CaptureError(f"Nie udało się otworzyć urządzenia audio: {e}") from e
+        log.info("Przechwyt: mikrofon=%s, wyjście=%s", self.mic_name, self.loopback_name)
+
+    def stop(self) -> None:
+        for stream in self._streams:
+            try:
+                stream.stop_stream()
+                stream.close()
+            except OSError:
+                log.warning("Błąd zamykania strumienia audio", exc_info=True)
+        self._streams = []
+        if self._pa is not None:
+            self._pa.terminate()
+            self._pa = None
+
+    def restart(self) -> None:
+        """Ponowna inicjalizacja PortAudio - odświeża listę urządzeń i domyślne urządzenia."""
+        self.stop()
+        self.start()
+
+    def healthy(self) -> bool:
+        if not self._streams:
+            return False
+        try:
+            if not all(s.is_active() for s in self._streams):
+                return False
+        except OSError:
+            return False
+        return time.monotonic() - self._last_mic < MIC_SILENCE_LIMIT
+
+    def _open(self, info: dict, on_pcm: OnPcm, is_mic: bool):
+        channels = int(info["maxInputChannels"]) or 1
+        rate = int(info["defaultSampleRate"])
+        mixer = Downmixer(rate, channels)
+
+        def callback(in_data, frame_count, time_info, status):
+            if is_mic:
+                self._last_mic = time.monotonic()
+            try:
+                on_pcm(mixer.process(in_data))
+            except Exception:
+                log.exception("Błąd przetwarzania audio")
+            return (None, pyaudio.paContinue)
+
+        return self._pa.open(
+            format=pyaudio.paInt16,
+            channels=channels,
+            rate=rate,
+            input=True,
+            input_device_index=int(info["index"]),
+            frames_per_buffer=rate // 10,
+            stream_callback=callback,
+        )

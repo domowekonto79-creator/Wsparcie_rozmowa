@@ -23,3 +23,7 @@ __pycache__/
 .venv/
 dist/
 build/
+
+# Nagrania testowe
+nagrania_test/
+*.wav
