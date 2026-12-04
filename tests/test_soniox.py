@@ -184,3 +184,24 @@ def test_release_finalized_trims_straddling_chunk():
     c = t._inflight[0]
     assert c.t_start == pytest.approx(0.15)
     assert c.duration == pytest.approx(0.05)
+
+
+async def test_handshake_drop_is_retried_not_fatal():
+    attempts = []
+
+    async def on_conn(reader, writer):
+        attempts.append(1)
+        writer.close()
+
+    srv = await asyncio.start_server(on_conn, "127.0.0.1", 0)
+    port = srv.sockets[0].getsockname()[1]
+    events = []
+    try:
+        t = SonioxTranscriber("k", "pl", False, events.append, url=f"ws://127.0.0.1:{port}", backoff=(0.01,))
+        await t.start()
+        await wait_for(lambda: len(attempts) >= 2)
+        await t.stop(timeout=1)
+    finally:
+        srv.close()
+        await srv.wait_closed()
+    assert not any(isinstance(e, SttStatus) and e.state == "error" for e in events)

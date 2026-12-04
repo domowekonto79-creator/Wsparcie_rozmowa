@@ -4,7 +4,7 @@ from collections import deque
 from contextlib import suppress
 
 from websockets.asyncio.client import ClientConnection, connect
-from websockets.exceptions import ConnectionClosed, InvalidStatus
+from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidStatus
 
 from ..audio.types import BYTES_PER_SAMPLE, SAMPLE_RATE, AudioChunk
 from .base import OnSttEvent, SttGap, SttStatus, SttUpdate
@@ -139,7 +139,7 @@ class SonioxTranscriber:
                     self._finished.set()
                     return
                 log.warning("Soniox: odrzucone połączenie (%s)", code)
-            except (OSError, ConnectionClosed, RetryableSttError, asyncio.TimeoutError) as e:
+            except (OSError, ConnectionClosed, InvalidHandshake, RetryableSttError, asyncio.TimeoutError) as e:
                 log.warning("Soniox: połączenie przerwane: %s", e)
             except Exception as e:
                 log.exception("Soniox: nieoczekiwany błąd")
