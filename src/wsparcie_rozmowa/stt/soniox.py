@@ -206,6 +206,8 @@ class SonioxTranscriber:
                 self._release_finalized(self._offset + resp.final_audio_s)
             self._on_event(resp.update)
             if resp.finished:
+                if not self._closing:
+                    raise RetryableSttError("Soniox zakończył strumień bez żądania")
                 self._inflight.clear()
                 self._finished.set()
                 return

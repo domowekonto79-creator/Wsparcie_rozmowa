@@ -225,3 +225,19 @@ async def test_backoff_grows_after_json_error_on_connected_stream():
     gaps = [b - a for a, b in zip(times, times[1:])]
     assert gaps[1] > gaps[0] + 0.1
     assert not any(isinstance(e, SttStatus) and e.state == "error" for e in events)
+
+
+async def test_unexpected_finished_triggers_reconnect():
+    async def finish_now(server, idx, ws):
+        await ws.send(json.dumps({"tokens": [], "finished": True}))
+        await ws.close()
+
+    server = FakeSoniox([finish_now, echo_words])
+    events = []
+    async with running(server) as url:
+        t = SonioxTranscriber("k", "pl", False, events.append, url=url, backoff=(0.01,))
+        await t.start()
+        t.send_audio(chunk(0))
+        await wait_for(lambda: len(finals(events)) == 1)
+        await t.stop(timeout=2)
+    assert len(server.configs) == 2
