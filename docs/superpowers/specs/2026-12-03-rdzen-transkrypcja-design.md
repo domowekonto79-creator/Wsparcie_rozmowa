@@ -111,6 +111,7 @@ class Transcriber(Protocol):
 - Wypowiedź tworzą kolejne tokeny ostateczne tego samego mówcy z tego samego kanału; nowa wypowiedź zaczyna się przy zmianie mówcy, przerwie ≥ 1,5 s lub `endpoint`. Wypowiedź bez tekstu wstępnego, do której od 3 s nie przybyły tokeny, jest zamykana (potrzebne na kanale bez `<end>`).
 - Tekst wstępny jest zastępowany przy każdej aktualizacji; wypowiedzi otwarte (niesfinalizowane) są dostępne osobno dla UI.
 - Wypowiedzi z obu kanałów są sortowane po `t_start`.
+- Numery rozmówców nadaje transkrypt przy pierwszej ostatecznej wypowiedzi danego mówcy (tekst wstępny ich nie nadaje). Ograniczenie: identyfikatory mówców Soniox obowiązują w obrębie jednego połączenia — po ponownym połączeniu „Rozmówca 1” może oznaczać inną osobę (do obserwacji w teście akceptacyjnym).
 - Znacznik przerwy: `Gap(channel, t_start, t_end)`.
 - Publikuje zdarzenia: wpis sfinalizowany (dla zapisu i przyszłych modułów części 2 i 3) oraz zmiana (dla UI).
 

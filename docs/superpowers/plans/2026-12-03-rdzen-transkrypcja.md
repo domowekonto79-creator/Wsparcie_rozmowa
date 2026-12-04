@@ -1775,6 +1775,7 @@ git commit -m "feat(config): ustawienia w JSON i klucz API w Menedżerze poświa
 ### Task 10: Sesja rozmowy — orkiestracja
 
 > **Uwaga:** uwzględnij poprawki C (pkt 2) z sekcji „Poprawki po przeglądzie zadań 1–4” na końcu planu.
+> **Uwaga:** uwzględnij też poprawkę G (pkt 1) na końcu planu.
 
 **Files:**
 - Create: `src/wsparcie_rozmowa/session.py`
@@ -2955,6 +2956,7 @@ git commit -m "feat(ui): okienko na wierzchu, ustawienia, punkt startowy i tryb 
 ### Task 14: Test Soniox na pliku i konfiguracja konta (z użytkownikiem)
 
 > **Uwaga:** uwzględnij poprawki B (pkt 4) z sekcji „Poprawki po przeglądzie zadań 1–4” na końcu planu.
+> **Uwaga:** uwzględnij też poprawkę F (pkt 7 i 10) oraz poprawkę G (pkt 2) na końcu planu.
 
 **Files:**
 - Create: `scripts/test_soniox_plik.py`
@@ -3408,7 +3410,9 @@ def test_mono_48k_becomes_16k():
 ```
 Commit: `test(audio): dokładniejsze testy konwersji`
 
-### Poprawka F — po przeglądzie zadania 5 (DO ZROBIENIA; zmienia `stt/soniox.py`, `stt/base.py`, `tests/test_soniox.py`, Task 14)
+### Poprawka F — po przeglądzie zadania 5 (WDROŻONA 2026-12-04; zmienia `stt/soniox.py`, `stt/base.py`, `tests/test_soniox.py`, Task 14)
+
+> **Stan:** wdrożona (commity 80fe551–397e494) i zatwierdzona w przeglądzie. Pole `_finished` usunięto (pkt 8) — fragmenty Task 5 i Poprawki D, które się do niego odwołują, są nieaktualne; źródłem prawdy dla `stt/soniox.py` jest kod w repo. Pkt 7 i 10 mają jeszcze część do zrobienia w Task 14.
 
 Stan: zadanie 5 wdrożone (commit 2cd41be, 26 testów przechodzi). Przegląd Opus: **DO POPRAWY**. Poniższe poprawki zostały sprawdzone przez recenzenta na kopii kodu (26/26 testów, każdy błąd znika). Każdą wprowadź z testem.
 
@@ -3431,10 +3435,9 @@ Test: serwer `asyncio.start_server`, który od razu zamyka połączenie, `backof
 4. **Nieoczekiwane `finished` kończy transkrypcję po cichu.** W `_receiver`:
 ```python
             if resp.finished:
-                self._inflight.clear()
-                if not self._closing:
+                if not self._closing:  # niesfinalizowane audio zostaje w _inflight i pójdzie ponownie
                     raise RetryableSttError("Soniox zakończył strumień bez żądania")
-                self._finished.set()
+                self._inflight.clear()
                 return
 ```
 
@@ -3470,3 +3473,33 @@ W Task 14 sprawdzić, czy Soniox przesuwa `final_audio_proc_ms` w ciszy.
 10. **Dokumentacja i Task 14:** w docstringu `Transcriber.send_audio` (`stt/base.py`) dopisz, że metodę wolno wołać tylko z wątku pętli zdarzeń. Dodaj w `SonioxTranscriber` właściwość `buffered_seconds` (suma długości `_inflight` + `_pending`). W Task 14 (`scripts/test_soniox_plik.py`) przy `--szybko` zamiast `sleep(0)` dawkuj według bufora: `while transcriber.buffered_seconds > 10: await asyncio.sleep(0.05)` — inaczej plik > 30 s przepełni lokalny bufor i test pokaże `SttGap` zamiast zachowania Soniox.
 
 Po wdrożeniu: przegląd Opus samej poprawki F, potem zadania 6–7.
+
+### Poprawka G — po przeglądzie poprawki F i zadań 6–7 (zmienia Task 10, 14)
+
+Przegląd Opus (2026-12-04): **ZATWIERDZONE Z UWAGAMI**. Już wdrożone (kod z przeglądu, sprawdzony na kopii):
+- 6fb2274 — `self._attempt = 0` dopiero po zwykłej odpowiedzi (nie po `finished`); testy: offset liczony od pierwszego ponownie wysłanego fragmentu, `SttGap` dopiero po odzyskaniu połączenia;
+- 497bb27 — atrapa przy Stop finalizuje rozpoczęte zdanie (jak Soniox) i nie przepuszcza wyjątku z `stop()`;
+- 9bf28cb — `open_utterances()` nie nadaje numerów mówcom na stałe (numeracja w pliku nie zależy od odświeżania UI).
+
+Do zrobienia:
+
+1. **Task 10 — wyjątek z obsługi zdarzenia nie może trafić do transkrypcji.** Wyjątek rzucony w `on_event` (np. `OSError` z `SessionWriter` przy pełnym dysku) wraca do `SonioxTranscriber._receiver` i jest traktowany jak zerwanie połączenia: pętla ponownych połączeń, wpisy nie trafiają do pliku, brak komunikatu. W `session.py` zastąp `_on_stt` przez:
+```python
+    def _on_stt(self, channel: Channel, event: SttEvent) -> None:
+        try:
+            if isinstance(event, SttStatus):
+                self.statuses[channel] = event
+                self._on_status()
+                return
+            self.transcript.apply(channel, event)
+        except Exception as e:
+            log.exception("Błąd obsługi zdarzenia transkrypcji (%s)", channel)
+            self.statuses[channel] = SttStatus("error", f"Błąd zapisu lub wyświetlania: {e}")
+            self._on_status()
+```
+Test w `tests/test_session.py`: subskrybent transkryptu (lub zapis) rzucający `OSError` → `_on_stt` nie rzuca, `session.statuses[kanał].state == "error"`.
+
+2. **Task 14 — dodatkowe obserwacje na prawdziwym Soniox** (zapisz wyniki w raporcie z zadania):
+   - plik WAV z ≥ 5 s ciszy na końcu, kanał rozmówców bez wykrywania końca wypowiedzi: czy ostatnie tokeny stają się ostateczne (inaczej `finalize_stale` ich nie zamknie, bo czeka na brak tekstu wstępnego);
+   - czy `final_audio_proc_ms` przesuwa się w ciszy (poprawka F pkt 7 — inaczej bufor 30 s rośnie w długiej ciszy);
+   - czy przy diaryzacji każdy token ma `speaker` (token bez mówcy rozbiłby wypowiedź na „Rozmówca 1 / Rozmówca / Rozmówca 1”).
