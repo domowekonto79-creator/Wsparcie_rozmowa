@@ -1,5 +1,6 @@
 import json
 import logging
+import shutil
 import time
 from contextlib import suppress
 from datetime import datetime
@@ -12,6 +13,15 @@ log = logging.getLogger(__name__)
 CHANNEL_NAMES = {"mic": "Ja", "loopback": "Rozmówcy"}
 REPLACE_ATTEMPTS = 10
 REPLACE_DELAY = 0.1  # s
+MIN_FREE_MB = 100
+
+
+def free_space_mb(path: Path) -> float:
+    """Wolne miejsce (MB) na dysku folderu lub jego najbliższego istniejącego rodzica."""
+    p = path
+    while not p.exists() and p.parent != p:
+        p = p.parent
+    return shutil.disk_usage(p).free / 1_000_000
 
 
 def write_atomic(path: Path, text: str) -> None:

@@ -3,7 +3,7 @@ from datetime import datetime
 
 from wsparcie_rozmowa.storage import writer as writer_module
 
-from wsparcie_rozmowa.storage.writer import SessionWriter, create_session_dir, fmt_time
+from wsparcie_rozmowa.storage.writer import SessionWriter, create_session_dir, fmt_time, free_space_mb
 from wsparcie_rozmowa.transcript.model import Gap, Utterance
 
 START = datetime(2026, 12, 3, 14, 30, 5)
@@ -67,3 +67,7 @@ def test_close_keeps_incremental_markdown_when_file_is_locked(tmp_path, monkeypa
     assert "Zażółć gęślą jaźń" in (tmp_path / "transkrypt.md").read_text(encoding="utf-8")
     assert json.loads((tmp_path / "meta.json").read_text(encoding="utf-8"))["duration_s"] == 10.0
     assert not (tmp_path / "transkrypt.md.tmp").exists()
+
+
+def test_free_space_for_nonexistent_folder_uses_existing_parent(tmp_path):
+    assert free_space_mb(tmp_path / "nie" / "ma") > 0
