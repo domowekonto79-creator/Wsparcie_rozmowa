@@ -67,6 +67,11 @@ class SonioxTranscriber:
         self._trim_buffer()
         self._wakeup.set()
 
+    @property
+    def buffered_seconds(self) -> float:
+        """Długość audio w buforze (wysłane-niesfinalizowane + niewysłane)."""
+        return sum(c.duration for c in self._inflight) + sum(c.duration for c in self._pending)
+
     async def stop(self, timeout: float = 10.0) -> None:
         self._closing = True
         self._stop_requested.set()

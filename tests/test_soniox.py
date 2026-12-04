@@ -387,3 +387,10 @@ async def test_gap_is_reported_after_reconnect():
     assert len(gaps) == 1
     assert gaps[0].t_start == pytest.approx(0.0) and gaps[0].t_end == pytest.approx(0.2)
     assert events.index(gaps[0]) > events.index(SttStatus("connected"))
+
+
+def test_buffered_seconds_sums_inflight_and_pending():
+    t = SonioxTranscriber("k", "pl", False, lambda e: None, url="ws://127.0.0.1:9")
+    t._inflight.append(chunk(0))
+    t._pending.extend([chunk(1), chunk(2)])
+    assert t.buffered_seconds == pytest.approx(0.3)
