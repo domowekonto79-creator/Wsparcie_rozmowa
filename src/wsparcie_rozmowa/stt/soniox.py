@@ -55,6 +55,7 @@ class SonioxTranscriber:
         self._closing = False
         self._wakeup = asyncio.Event()
         self._finished = asyncio.Event()
+        self._stop_requested = asyncio.Event()
         self._task: asyncio.Task | None = None
 
     async def start(self) -> None:
@@ -69,6 +70,7 @@ class SonioxTranscriber:
 
     async def stop(self, timeout: float = 10.0) -> None:
         self._closing = True
+        self._stop_requested.set()
         self._wakeup.set()
         if self._task is None:
             return
@@ -152,7 +154,11 @@ class SonioxTranscriber:
             delay = self._backoff[min(self._attempt, len(self._backoff) - 1)]
             self._attempt += 1
             self._on_event(SttUpdate())  # czyści tekst wstępny w UI
-            await asyncio.sleep(delay)
+            if self._closing:
+                await asyncio.sleep(delay)
+            else:
+                with suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self._stop_requested.wait(), delay)
 
     async def _session(self) -> None:
         headers = {"Authorization": f"Bearer {self._api_key}"}

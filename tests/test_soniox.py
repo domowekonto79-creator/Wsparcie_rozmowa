@@ -241,3 +241,21 @@ async def test_unexpected_finished_triggers_reconnect():
         await wait_for(lambda: len(finals(events)) == 1)
         await t.stop(timeout=2)
     assert len(server.configs) == 2
+
+
+async def test_stop_during_backoff_does_not_wait_for_it():
+    server = FakeSoniox([swallow_then_drop, echo_words])
+    events = []
+    async with running(server) as url:
+        t = SonioxTranscriber("k", "pl", False, events.append, url=url, backoff=(5.0,))
+        await t.start()
+        t.send_audio(chunk(0))
+        t.send_audio(chunk(1))
+        await wait_for(lambda: t._attempt >= 1)  # połączenie zerwane, trwa backoff
+        loop = asyncio.get_running_loop()
+        t0 = loop.time()
+        await t.stop(timeout=3)
+        elapsed = loop.time() - t0
+    assert elapsed < 1.5
+    assert len(finals(events)) == 2
+    assert not any(isinstance(e, SttGap) for e in events)
