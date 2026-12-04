@@ -394,3 +394,53 @@ def test_buffered_seconds_sums_inflight_and_pending():
     t._inflight.append(chunk(0))
     t._pending.extend([chunk(1), chunk(2)])
     assert t.buffered_seconds == pytest.approx(0.3)
+
+
+async def finalize_first_then_drop(server, idx, ws):
+    """Finalizuje pierwszy fragment, drugi przyjmuje bez odpowiedzi i zrywa połączenie."""
+    async for msg in ws:
+        if isinstance(msg, bytes):
+            server.audio_bytes[idx] += len(msg)
+            ms = server.audio_bytes[idx] // 32
+            if ms == 100:
+                await ws.send(json.dumps({
+                    "tokens": [{"text": " słowo", "start_ms": 0, "end_ms": 100, "is_final": True}],
+                    "final_audio_proc_ms": 100, "total_audio_proc_ms": 100,
+                }))
+            else:
+                await ws.close(code=1011)
+                return
+
+
+async def test_reconnect_recomputes_offset_from_first_resent_chunk():
+    server = FakeSoniox([finalize_first_then_drop, echo_words])
+    events = []
+    async with running(server) as url:
+        t = SonioxTranscriber("k", "pl", False, events.append, url=url, backoff=(0.01,))
+        await t.start()
+        t.send_audio(chunk(0))
+        await wait_for(lambda: len(finals(events)) == 1)
+        t.send_audio(chunk(1))
+        await wait_for(lambda: len(finals(events)) == 2)
+        await t.stop(timeout=2)
+    assert server.audio_bytes[1] == len(CHUNK)  # ponownie wysłany tylko niesfinalizowany fragment
+    assert [round(tok.t_end, 2) for tok in finals(events)] == [0.1, 0.2]
+
+
+async def test_gap_is_reported_after_reconnect_strict():
+    server = FakeSoniox([error_503_and_close, echo_words])
+    events = []
+    async with running(server) as url:
+        t = SonioxTranscriber("k", "pl", False, events.append, url=url, backoff=(0.3,))
+        t.BUFFER_SECONDS = 0.3
+        await t.start()
+        await wait_for(lambda: t._attempt >= 1)
+        for i in range(5):
+            t.send_audio(chunk(i))
+        await wait_for(lambda: any(isinstance(e, SttGap) for e in events))
+        await wait_for(lambda: len(finals(events)) == 3)
+        await t.stop(timeout=2)
+    gaps = [e for e in events if isinstance(e, SttGap)]
+    connected = [i for i, e in enumerate(events) if e == SttStatus("connected")]
+    assert len(gaps) == 1 and len(connected) == 2
+    assert events.index(gaps[0]) > connected[1]

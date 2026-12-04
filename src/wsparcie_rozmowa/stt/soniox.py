@@ -212,7 +212,6 @@ class SonioxTranscriber:
                 if resp.error_code in FATAL_ERROR_CODES:
                     raise FatalSttError(message)
                 raise RetryableSttError(message)
-            self._attempt = 0  # serwer przyjął strumień
             if resp.final_audio_s is not None and self._offset is not None:
                 self._release_finalized(self._offset + resp.final_audio_s)
             self._on_event(resp.update)
@@ -221,4 +220,5 @@ class SonioxTranscriber:
                     raise RetryableSttError("Soniox zakończył strumień bez żądania")
                 self._inflight.clear()
                 return
+            self._attempt = 0  # serwer przyjął strumień
         raise RetryableSttError("Połączenie zamknięte przez serwer")
