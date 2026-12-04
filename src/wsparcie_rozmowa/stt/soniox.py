@@ -111,6 +111,8 @@ class SonioxTranscriber:
             break
 
     def _note_dropped(self, t_start: float, t_end: float) -> None:
+        if self._dropped is not None and t_start > self._dropped[1] + 1e-6:
+            self._flush_dropped()  # nieciągły epizod - nie scalać
         if self._dropped is None:
             self._dropped = (t_start, t_end)
         else:

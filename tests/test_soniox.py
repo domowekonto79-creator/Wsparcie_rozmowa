@@ -289,3 +289,14 @@ async def test_sender_does_not_lose_chunk_when_trimmed_during_send():
     for i in range(4):
         start = round(i * 0.1, 2)
         assert start in kept or lost_start - 1e-9 <= start and start + 0.1 <= lost_end + 1e-9
+
+
+def test_note_dropped_does_not_merge_disjoint_intervals():
+    events = []
+    t = SonioxTranscriber("k", "pl", False, events.append, url="ws://127.0.0.1:9")
+    t._note_dropped(0.0, 0.1)
+    t._note_dropped(0.1, 0.2)  # ciągły - scalany
+    t._note_dropped(5.0, 5.1)  # nieciągły - osobny epizod
+    t._flush_dropped()
+    gaps = [e for e in events if isinstance(e, SttGap)]
+    assert [(g.t_start, g.t_end) for g in gaps] == [(0.0, 0.2), (5.0, 5.1)]
