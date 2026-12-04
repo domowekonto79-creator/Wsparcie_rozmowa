@@ -99,3 +99,15 @@ def test_finalize_stale_waits_while_partial_pending():
     tr.apply("loopback", SttUpdate(final=(tok("Tak", 0.0, "1"),), partial=(tok(" i", 0.4, "1"),)))
     tr.finalize_stale(10.0)
     assert tr.entries() == []
+
+
+def test_partial_speaker_does_not_consume_number():
+    def run(with_ui):
+        tr = Transcript()
+        tr.apply("loopback", SttUpdate(final=(tok("Tak", 0.0, "1"),), partial=(tok(" no", 0.4, "2"),)))
+        if with_ui:
+            assert [u.speaker for u in tr.open_utterances()] == ["Rozmówca 1", "Rozmówca 2"]
+        tr.apply("loopback", SttUpdate(final=(tok(" no", 0.4, "1"),)))
+        tr.apply("loopback", SttUpdate(final=(tok("Dobrze", 3.0, "3"),), endpoint=True))
+        return [u.speaker for u in tr.entries()]
+    assert run(True) == run(False) == ["Rozmówca 1", "Rozmówca 2"]

@@ -84,12 +84,14 @@ class Transcript:
         if changed:
             self._notify_changed()
 
-    def label(self, channel: Channel, speaker_id: str | None) -> str:
+    def label(self, channel: Channel, speaker_id: str | None, speakers: dict[str, str] | None = None) -> str:
+        """Etykieta mówcy; numer nadawany przy pierwszym użyciu w `speakers` (domyślnie: stała numeracja kanału)."""
         if channel == "mic":
             return ME
         if speaker_id is None:
             return "Rozmówca"
-        speakers = self._channels[channel].speakers
+        if speakers is None:
+            speakers = self._channels[channel].speakers
         if speaker_id not in speakers:
             speakers[speaker_id] = f"Rozmówca {len(speakers) + 1}"
         return speakers[speaker_id]
@@ -98,9 +100,10 @@ class Transcript:
         result: list[Utterance] = []
         for channel, state in self._channels.items():
             groups: list[tuple[str, list[tuple[Token, bool]]]] = []
+            names = dict(state.speakers)  # kopia: tekst wstępny nie nadaje numerów na stałe
             tagged = [(t, True) for t in state.current] + [(t, False) for t in state.partial]
             for token, is_final in tagged:
-                label = self.label(channel, token.speaker)
+                label = self.label(channel, token.speaker, names)
                 if groups and groups[-1][0] == label:
                     groups[-1][1].append((token, is_final))
                 else:
