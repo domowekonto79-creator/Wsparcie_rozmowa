@@ -1,35 +1,8 @@
-import keyring
 import pytest
-from keyring.backend import KeyringBackend
 
 from wsparcie_rozmowa.config import (
     Settings, app_dir, default_output_dir, get_soniox_key, load_settings, save_settings, set_soniox_key,
 )
-
-
-class MemoryKeyring(KeyringBackend):
-    priority = 1
-
-    def __init__(self):
-        super().__init__()
-        self.store = {}
-
-    def get_password(self, service, username):
-        return self.store.get((service, username))
-
-    def set_password(self, service, username, password):
-        self.store[(service, username)] = password
-
-    def delete_password(self, service, username):
-        self.store.pop((service, username), None)
-
-
-@pytest.fixture
-def memory_keyring():
-    previous = keyring.get_keyring()
-    keyring.set_keyring(MemoryKeyring())
-    yield
-    keyring.set_keyring(previous)
 
 
 def test_missing_file_gives_defaults(tmp_path):
@@ -95,6 +68,7 @@ def test_save_leaves_no_temporary_file(tmp_path):
     assert not (tmp_path / "config.json.tmp").exists()
 
 
+@pytest.mark.real_paths
 def test_default_output_dir_is_in_app_dir():
     assert default_output_dir() == app_dir() / "Rozmowy"
     assert (app_dir() / "pyproject.toml").exists()  # uruchomienie ze źródeł
