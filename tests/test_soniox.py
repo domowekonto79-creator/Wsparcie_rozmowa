@@ -205,3 +205,23 @@ async def test_handshake_drop_is_retried_not_fatal():
         srv.close()
         await srv.wait_closed()
     assert not any(isinstance(e, SttStatus) and e.state == "error" for e in events)
+
+
+async def test_backoff_grows_after_json_error_on_connected_stream():
+    times = []
+
+    async def error_503(server, idx, ws):
+        times.append(asyncio.get_running_loop().time())
+        await ws.send(json.dumps({"tokens": [], "error_code": 503, "error_type": "unavailable", "error_message": "busy"}))
+        await ws.close()
+
+    server = FakeSoniox([error_503] * 4)
+    events = []
+    async with running(server) as url:
+        t = SonioxTranscriber("k", "pl", False, events.append, url=url, backoff=(0.2, 0.4, 0.8))
+        await t.start()
+        await wait_for(lambda: len(times) >= 3, timeout=5)
+        await t.stop(timeout=1)
+    gaps = [b - a for a, b in zip(times, times[1:])]
+    assert gaps[1] > gaps[0] + 0.1
+    assert not any(isinstance(e, SttStatus) and e.state == "error" for e in events)

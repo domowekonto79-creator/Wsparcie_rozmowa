@@ -161,7 +161,6 @@ class SonioxTranscriber:
             self._pending.extendleft(reversed(self._inflight))
             self._inflight.clear()
             self._offset = None
-            self._attempt = 0
             self._on_event(SttStatus("connected"))
             self._flush_dropped()
             sender = asyncio.create_task(self._sender(ws))
@@ -201,6 +200,7 @@ class SonioxTranscriber:
                 if resp.error_code in FATAL_ERROR_CODES:
                     raise FatalSttError(message)
                 raise RetryableSttError(message)
+            self._attempt = 0  # serwer przyjął strumień
             if resp.final_audio_s is not None and self._offset is not None:
                 self._release_finalized(self._offset + resp.final_audio_s)
             self._on_event(resp.update)
