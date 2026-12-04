@@ -28,3 +28,14 @@ def test_null_capture_is_healthy():
     c.restart()
     assert c.healthy()
     c.stop()
+
+
+async def test_stop_mid_sentence_finalizes_spoken_words():
+    events = []
+    t = FakeTranscriber("mic", "pl", False, events.append, script=[(0.0, None, "Raz dwa trzy cztery")], speed=1.0)
+    await t.start()
+    await asyncio.sleep(0.45)  # padły 2 słowa
+    await t.stop()
+    finals = [e for e in events if isinstance(e, SttUpdate) and e.final]
+    assert len(finals) == 1 and "".join(tok.text for tok in finals[0].final) == "Raz dwa"
+    assert events[-1] == SttStatus("stopped")

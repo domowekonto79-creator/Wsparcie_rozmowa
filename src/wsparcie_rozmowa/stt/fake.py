@@ -1,8 +1,10 @@
 import asyncio
-from contextlib import suppress
+import logging
 
 from ..audio.types import AudioChunk
 from .base import Channel, OnSttEvent, SttStatus, SttUpdate, Token
+
+log = logging.getLogger(__name__)
 
 Line = tuple[float, str | None, str]  # (czas startu [s], id mówcy, zdanie)
 
@@ -35,6 +37,7 @@ class FakeTranscriber:
         self._script = script if script is not None else DEMO_SCRIPT[channel]
         self._speed = speed
         self._task: asyncio.Task | None = None
+        self._spoken: list[Token] = []  # słowa bieżącego zdania (jeszcze wstępne)
 
     async def start(self) -> None:
         self._on_event(SttStatus("connected"))
@@ -46,8 +49,15 @@ class FakeTranscriber:
     async def stop(self, timeout: float = 10.0) -> None:
         if self._task is not None:
             self._task.cancel()
-            with suppress(asyncio.CancelledError):
+            try:
                 await self._task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                log.exception("Atrapa transkrypcji: zadanie zakończyło się wyjątkiem")
+        if self._spoken:  # jak Soniox przy zatrzymaniu: rozpoczęte zdanie staje się ostateczne
+            self._on_event(SttUpdate(final=tuple(self._spoken), endpoint=True))
+            self._spoken = []
         self._on_event(SttStatus("stopped"))
 
     async def _play(self) -> None:
@@ -58,10 +68,12 @@ class FakeTranscriber:
             if delay > 0:
                 await asyncio.sleep(delay)
             tokens: list[Token] = []
+            self._spoken = tokens
             for i, word in enumerate(sentence.split(" ")):
                 start = at + i * WORD_SECONDS
                 text = word if i == 0 else " " + word
                 tokens.append(Token(text, start, start + WORD_SECONDS * 0.8, speaker))
                 self._on_event(SttUpdate(partial=tuple(tokens)))
                 await asyncio.sleep(WORD_SECONDS / self._speed)
+            self._spoken = []
             self._on_event(SttUpdate(final=tuple(tokens), endpoint=True))
