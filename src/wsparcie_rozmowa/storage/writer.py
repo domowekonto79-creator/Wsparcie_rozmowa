@@ -1,10 +1,41 @@
 import json
+import logging
+import time
+from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 
 from ..transcript.model import Entry, Gap
 
+log = logging.getLogger(__name__)
+
 CHANNEL_NAMES = {"mic": "Ja", "loopback": "Rozmówcy"}
+REPLACE_ATTEMPTS = 10
+REPLACE_DELAY = 0.1  # s
+
+
+def write_atomic(path: Path, text: str) -> None:
+    """Zapis przez plik tymczasowy: po awarii zostaje stara albo nowa wersja, nigdy połowa.
+
+    Na Windows os.replace zawodzi (PermissionError), gdy plik docelowy chwilowo trzyma
+    inny proces - antywirus, indeksowanie, OneDrive (Dokumenty bywają w OneDrive).
+    Ponawiamy przez ~1 s; przy porażce plik tymczasowy jest usuwany, a błąd zgłaszany.
+    """
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        for attempt in range(REPLACE_ATTEMPTS):
+            try:
+                tmp.replace(path)
+                return
+            except PermissionError:
+                if attempt == REPLACE_ATTEMPTS - 1:
+                    raise
+                time.sleep(REPLACE_DELAY)
+    except OSError:
+        with suppress(OSError):
+            tmp.unlink()
+        raise
 
 
 def fmt_time(seconds: float) -> str:
@@ -74,13 +105,17 @@ class SessionWriter:
         self._jsonl.flush()
 
     def close(self, duration: float) -> None:
-        self._md.close()
-        self._jsonl.close()
+        try:
+            self._md.close()
+        finally:
+            self._jsonl.close()
         ordered = sorted(self._entries, key=lambda e: e.t_start)
         body = "".join(md_line(e) + "\n\n" for e in ordered)
-        tmp = self.folder / "transkrypt.md.tmp"
-        tmp.write_text(self._header(duration) + body, encoding="utf-8")
-        tmp.replace(self.folder / "transkrypt.md")
+        try:
+            write_atomic(self.folder / "transkrypt.md", self._header(duration) + body)
+        except OSError:
+            # wersja przyrostowa jest kompletna (flush po każdym wpisie) - zostaje, tylko nieposortowana
+            log.warning("Nie udało się przepisać transkrypt.md w kolejności czasowej", exc_info=True)
         self._meta["duration_s"] = round(duration, 1)
         self._write_meta()
 
@@ -91,4 +126,4 @@ class SessionWriter:
         return "\n".join(lines) + "\n\n"
 
     def _write_meta(self) -> None:
-        (self.folder / "meta.json").write_text(json.dumps(self._meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        write_atomic(self.folder / "meta.json", json.dumps(self._meta, ensure_ascii=False, indent=2))

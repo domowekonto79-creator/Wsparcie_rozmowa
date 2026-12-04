@@ -1,6 +1,8 @@
 import json
 from datetime import datetime
 
+from wsparcie_rozmowa.storage import writer as writer_module
+
 from wsparcie_rozmowa.storage.writer import SessionWriter, create_session_dir, fmt_time
 from wsparcie_rozmowa.transcript.model import Gap, Utterance
 
@@ -50,4 +52,18 @@ def test_close_rewrites_markdown_in_time_order_with_duration(tmp_path):
     assert "- Język: EN" in md
     assert "*[przerwa w transkrypcji (Rozmówcy) 00:10–00:40]*" in md
     assert json.loads((tmp_path / "meta.json").read_text(encoding="utf-8"))["duration_s"] == 125.0
+    assert not (tmp_path / "transkrypt.md.tmp").exists()
+
+
+def test_close_keeps_incremental_markdown_when_file_is_locked(tmp_path, monkeypatch):
+    monkeypatch.setattr(writer_module, "REPLACE_DELAY", 0.0)
+    w = SessionWriter(tmp_path, START, "pl", "soniox-eu", "0.1.0")
+    w.add(Utterance("mic", "Ja", "Zażółć gęślą jaźń", "", 1.0, 2.0, True))
+    holder = open(tmp_path / "transkrypt.md", encoding="utf-8")  # antywirus / OneDrive / edytor
+    try:
+        w.close(10.0)
+    finally:
+        holder.close()
+    assert "Zażółć gęślą jaźń" in (tmp_path / "transkrypt.md").read_text(encoding="utf-8")
+    assert json.loads((tmp_path / "meta.json").read_text(encoding="utf-8"))["duration_s"] == 10.0
     assert not (tmp_path / "transkrypt.md.tmp").exists()
