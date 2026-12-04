@@ -2415,6 +2415,7 @@ git commit -m "feat(ui): renderowanie transkryptu do HTML"
 ### Task 13: Okienko, ustawienia, punkt startowy i tryb demo
 
 > **Uwaga:** uwzględnij poprawki B (pkt 3) z sekcji „Poprawki po przeglądzie zadań 1–4” na końcu planu.
+> **Uwaga:** uwzględnij też poprawkę H (pkt 1–5) na końcu planu — pkt 1–2 zrób PRZED Step 1 zadania 13.
 
 **Files:**
 - Create: `src/wsparcie_rozmowa/ui/dialogs.py`, `src/wsparcie_rozmowa/ui/settings.py`, `src/wsparcie_rozmowa/ui/overlay.py`, `src/wsparcie_rozmowa/app.py`, `uruchom.bat`
@@ -3503,3 +3504,88 @@ Test w `tests/test_session.py`: subskrybent transkryptu (lub zapis) rzucający `
    - plik WAV z ≥ 5 s ciszy na końcu, kanał rozmówców bez wykrywania końca wypowiedzi: czy ostatnie tokeny stają się ostateczne (inaczej `finalize_stale` ich nie zamknie, bo czeka na brak tekstu wstępnego);
    - czy `final_audio_proc_ms` przesuwa się w ciszy (poprawka F pkt 7 — inaczej bufor 30 s rośnie w długiej ciszy);
    - czy przy diaryzacji każdy token ma `speaker` (token bez mówcy rozbiłby wypowiedź na „Rozmówca 1 / Rozmówca / Rozmówca 1”).
+
+### Poprawka H — po przeglądzie zadań 8–10 i decyzji o folderze zapisu (zmienia Task 9, 13; spec 3.5)
+
+Przegląd Opus zadań 8–10 (2026-12-04): **DO POPRAWY** → poprawki z przeglądu już wdrożone (4f14caa `session.py`: pętla sesji i Stop odporne na błędy zapisu; fd2af94 `writer.py`: atomowy zapis z ponawianiem na Windows; e067495 `config.py`: odporny odczyt i atomowy zapis). Kod w repo jest źródłem prawdy dla tych plików.
+
+Decyzja użytkownika (2026-12-04): transkrypty **nie** w Dokumentach (u użytkownika Dokumenty są w OneDrive → synchronizacja do chmury, sprzeczna z „dane tylko w UE”), tylko **w katalogu aplikacji**, z możliwością zmiany w Ustawieniach (pole „Folder zapisu” już jest w `SettingsDialog`). Obawa o brak miejsca po długiej rozmowie: aplikacja nie zapisuje audio, tylko tekst (~0,5 MB na godzinę), zapisywany przyrostowo w trakcie rozmowy — kompresja nic nie da; zamiast niej sprawdzenie wolnego miejsca przy Start.
+
+1. **Task 9 — domyślny folder w katalogu aplikacji.** W `src/wsparcie_rozmowa/config.py`:
+```python
+import sys
+...
+def app_dir() -> Path:
+    """Katalog aplikacji: folder pliku .exe po spakowaniu, katalog projektu przy uruchomieniu ze źródeł."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    here = Path(__file__).resolve()
+    for parent in here.parents:
+        if (parent / "pyproject.toml").exists():
+            return parent
+    return here.parents[2]
+
+
+def default_output_dir() -> Path:
+    return app_dir() / "Rozmowy"
+```
+Usuń nieużywany import `user_documents_dir`; komentarz pola `output_dir` → `# pusty = domyślny folder Rozmowy w katalogu aplikacji`. W `.gitignore` dopisz sekcję `# Transkrypty rozmów (dane osobowe)` z linią `Rozmowy/`. Testy w `tests/test_config.py`: `default_output_dir() == app_dir() / "Rozmowy"`, `(app_dir() / "pyproject.toml").exists()` (uruchomienie ze źródeł), `Settings().output_path == default_output_dir()`.
+
+2. **Sprawdzenie wolnego miejsca.** W `src/wsparcie_rozmowa/storage/writer.py`:
+```python
+import shutil
+...
+MIN_FREE_MB = 100
+
+
+def free_space_mb(path: Path) -> float:
+    """Wolne miejsce (MB) na dysku folderu lub jego najbliższego istniejącego rodzica."""
+    p = path
+    while not p.exists() and p.parent != p:
+        p = p.parent
+    return shutil.disk_usage(p).free / 1_000_000
+```
+Test w `tests/test_writer.py`: `free_space_mb(tmp_path / "nie" / "ma") > 0`.
+W Task 13, `OverlayWindow._start`: po potwierdzeniu słuchawek, przed utworzeniem sesji:
+```python
+        free = free_space_mb(self._settings.output_path)
+        if free < MIN_FREE_MB and not await self._confirm_low_space(free):
+            return
+```
+`_confirm_low_space(free) -> bool` jak `_confirm_headphones` (QMessageBox z ikoną Warning, Ok/Cancel, przez `run_dialog`), tekst: `f"Na dysku folderu zapisu zostało tylko {free:.0f} MB. Transkrypt zajmuje ok. 0,5 MB na godzinę, ale przy pełnym dysku zapis się zatrzyma. Rozpocząć mimo to?"`.
+
+3. **Task 13 — `_stop` nie może się wysypać na błędzie zapisu.** Po poprawce 4f14caa `session.stop()` rzuca już tylko błąd końcowego zamknięcia plików. W `_stop`:
+```python
+        error: Exception | None = None
+        try:
+            await session.stop()
+        except Exception as e:
+            log.exception("Błąd kończenia sesji")
+            error = e
+        finally:
+            ...  # bez zmian
+        self._render(session)
+        if error is None:
+            self.status_label.setText("Sesja zakończona. Transkrypt zapisany.")
+        else:
+            self.status_label.setText(
+                f"<span style='color:{ERR_COLOR}'>Sesja zakończona, ale zapis się nie powiódł: {html.escape(str(error))}</span>")
+```
+(`log = logging.getLogger(__name__)` w `overlay.py`, jeśli go nie ma.)
+
+4. **Task 13 — `_fatal_error` z właściwą podpowiedzią** (nie zawsze „sprawdź klucz”):
+```python
+    async def _fatal_error(self, message: str) -> None:
+        await self._stop()
+        if message.startswith("Błąd zapisu"):
+            hint = "Sprawdź wolne miejsce i dostęp do folderu zapisu (Ustawienia)."
+        elif message.startswith("Soniox 40"):
+            hint = "Sprawdź klucz API Soniox oraz dostęp projektu do regionu UE."
+        else:
+            hint = "Szczegóły w pliku logu aplikacji."
+        await show_message(self, "Transkrypcja zatrzymana", f"Wystąpił błąd:\n{message}\n\n{hint}", QMessageBox.Icon.Warning)
+```
+
+5. **Task 13 — testy nie mogą dotykać prawdziwego systemu.** `SettingsDialog` woła `get_soniox_key()`, a `_start` woła `save_settings()` bez ścieżki. Dodaj `tests/conftest.py` z fixturą `autouse=True`, która: ustawia keyring w pamięci (jak fixture w `tests/test_config.py` — przenieś ją do conftest i usuń duplikat), przekierowuje `config_path` i `default_output_dir` do `tmp_path` (patchuj tam, gdzie nazwa jest używana — także moduły, które zrobiły `from ..config import ...`). Testy z `test_config.py` sprawdzające `app_dir()`/`default_output_dir()` (pkt 1) muszą widzieć prawdziwe funkcje — daj im możliwość wyłączenia przekierowania (np. marker lub osobna fixture).
+
+6. **Do zrobienia w Task 11 z użytkownikiem:** przy ręcznym teście sprawdzić wyciszony mikrofon (czy nie powoduje restartu przechwytu co 2 s) i czy restart PortAudio nie przycina okna.

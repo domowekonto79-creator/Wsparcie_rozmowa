@@ -117,7 +117,7 @@ class Transcriber(Protocol):
 
 ### 3.5 `storage/writer`
 
-Folder sesji: `Dokumenty\Wsparcie_rozmowa\RRRR-MM-DD_GGMM\` (folder bazowy konfigurowalny; przy kolizji nazwy dopisywany sufiks `_2`, `_3`…).
+Folder sesji: `<katalog aplikacji>\Rozmowy\RRRR-MM-DD_GGMM\` (folder bazowy zmieniany w Ustawieniach; przy kolizji nazwy dopisywany sufiks `_2`, `_3`…). Domyślnie nie w Dokumentach — te bywają synchronizowane z OneDrive, co kłóci się z wymogiem przetwarzania w UE. Zapisywany jest tylko tekst (~0,5 MB/h), przyrostowo w trakcie rozmowy; przy Start aplikacja ostrzega, gdy na dysku jest < 100 MB wolnego miejsca.
 
 - `transkrypt.md` — do czytania; nagłówek (data, język, czas trwania przy Stop), linie `**[mm:ss] Rozmówca 1:** tekst`. Dopisywany na bieżąco; przy Stop przepisywany w kolejności czasowej.
 - `transkrypt.jsonl` — jedna linia JSON na wpis: `{"type": "utterance", "t_start", "t_end", "channel", "speaker", "text"}` lub `{"type": "gap", ...}`; wejście dla części 3.
