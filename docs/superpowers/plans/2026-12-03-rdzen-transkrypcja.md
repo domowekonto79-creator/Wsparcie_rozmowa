@@ -3589,3 +3589,19 @@ W Task 13, `OverlayWindow._start`: po potwierdzeniu słuchawek, przed utworzenie
 5. **Task 13 — testy nie mogą dotykać prawdziwego systemu.** `SettingsDialog` woła `get_soniox_key()`, a `_start` woła `save_settings()` bez ścieżki. Dodaj `tests/conftest.py` z fixturą `autouse=True`, która: ustawia keyring w pamięci (jak fixture w `tests/test_config.py` — przenieś ją do conftest i usuń duplikat), przekierowuje `config_path` i `default_output_dir` do `tmp_path` (patchuj tam, gdzie nazwa jest używana — także moduły, które zrobiły `from ..config import ...`). Testy z `test_config.py` sprawdzające `app_dir()`/`default_output_dir()` (pkt 1) muszą widzieć prawdziwe funkcje — daj im możliwość wyłączenia przekierowania (np. marker lub osobna fixture).
 
 6. **Do zrobienia w Task 11 z użytkownikiem:** przy ręcznym teście sprawdzić wyciszony mikrofon (czy nie powoduje restartu przechwytu co 2 s) i czy restart PortAudio nie przycina okna.
+
+### Poprawka I — stan na koniec 2026-12-04 i następne kroki
+
+**Zrobione (gałąź `feature/rdzen`, 106 testów przechodzi):** zadania 1–13 wraz z poprawkami A–H. Przeglądy Opus zatwierdzone: zadania 1–12 (poprawki z przeglądów wdrożone: m.in. 4f14caa, fd2af94, e067495 dla 8–10 oraz łatka przechwytu audio dla 11–12). Zadanie 13 (c8d4290, cdbf5ca, 52c2482, 377ba1e) — **przegląd Opus przerwany, do powtórzenia**.
+
+**Ręczny test audio (Task 11 Step 3) z użytkownikiem — wynik:** Jabra Link 390 (mikrofon i „Głośniki … [Loopback]”), polskie znaki poprawne, `Przechwyt sprawny: True`, oba pliki po 10,0 s, odsłuch bez zniekształceń. Start przechwytu 250 ms, stop 24 ms.
+
+Do zrobienia (w tej kolejności):
+
+1. **Przegląd Opus zadania 13** (zakres jak wyżej). Uwzględnić propozycje z przeglądu 11–12: (a) w `OverlayWindow._start` zamienić krotkę `(CaptureError, OSError, RuntimeError)` na `except Exception` (inaczej np. `ValueError` zostawia martwą sesję); (b) w `_render` pomijać odświeżenie, gdy `view.textCursor().hasSelection()` (`setHtml` co 200 ms kasuje zaznaczenie — nie da się skopiować tekstu w trakcie rozmowy). Sprawdzić też `QFileDialog.getExistingDirectory` wołane synchronicznie wewnątrz dialogu otwartego przez `run_dialog` (qasync).
+
+2. **Rzadsze ponawianie restartu przechwytu** (pomiar: start PortAudio 250 ms > próg 150 ms — przy braku urządzenia restart co ~1 s przycinałby okno). W `Session`: po nieudanym restarcie kolejne próby po 1 → 2 → 5 s (dalej co 5 s); licznik zerowany po udanym restarcie i przy ręcznym „↻” (`restart_capture` wywołane z UI próbuje od razu). Log „Przechwyt audio niesprawny” tylko przy zmianie stanu (nie co próbę). Testy z atrapą przechwytu i sztucznym zegarem.
+
+3. **Ręcznie z użytkownikiem:** (a) wyciszony mikrofon w Windows/na słuchawkach → `sprawdz_audio.py` daje `True` i 10 s ciszy w `mic.wav`; w aplikacji brak powtarzanego „Przechwyt audio niesprawny”; (b) tryb demo — lista z Task 13 Step 8 + „Wybierz…” w Ustawieniach bez zawieszenia, folder w `Rozmowy\`; (c) odłączenie/podłączenie słuchawek w trakcie sesji i „↻”.
+
+4. Przegląd końcowy całości (Opus), potem Task 14 (konto Soniox w regionie UE — użytkownik; uwzględnić F pkt 7 i 10, G pkt 2) i Task 15 (test w Teams; w Teams/Meet głośnik i mikrofon = urządzenia domyślne Windows, także „domyślne komunikacyjne”; sprawdzić log „Opóźnienie osi audio przy Stop”).
