@@ -1,6 +1,7 @@
 import asyncio
 import json
 from contextlib import asynccontextmanager, suppress
+from http import HTTPStatus
 
 import pytest
 from websockets.asyncio.server import serve
@@ -112,6 +113,7 @@ async def test_invalid_key_is_fatal_and_not_retried():
         t = SonioxTranscriber("bad", "pl", False, events.append, url=url, backoff=(0.01,))
         await t.start()
         await wait_for(lambda: any(isinstance(e, SttStatus) and e.state == "error" for e in events))
+        await asyncio.sleep(0.1)  # gdyby błąd był ponawiany, drugie połączenie zdążyłoby powstać
         await t.stop(timeout=1)
     assert len(server.configs) == 1
     err = next(e for e in events if isinstance(e, SttStatus) and e.state == "error")
@@ -318,3 +320,70 @@ async def test_stop_returns_quickly_when_task_died_from_callback_error():
     await t.stop(timeout=5)  # nie może czekać do limitu ani rzucać wyjątku
     assert loop.time() - t0 < 1.0
     assert events[-1] == SttStatus("stopped")
+
+
+async def test_http_401_on_handshake_is_fatal_and_not_retried():
+    attempts = []
+
+    def deny(connection, request):
+        attempts.append(1)
+        return connection.respond(HTTPStatus.UNAUTHORIZED, "brak dostępu\n")
+
+    events = []
+    async with serve(lambda ws: None, "127.0.0.1", 0, process_request=deny) as srv:
+        port = list(srv.sockets)[0].getsockname()[1]
+        t = SonioxTranscriber("bad", "pl", False, events.append, url=f"ws://127.0.0.1:{port}", backoff=(0.01,))
+        await t.start()
+        await wait_for(lambda: any(isinstance(e, SttStatus) and e.state == "error" for e in events))
+        await asyncio.sleep(0.1)
+        await t.stop(timeout=1)
+    assert len(attempts) == 1
+    err = next(e for e in events if isinstance(e, SttStatus) and e.state == "error")
+    assert "401" in err.message
+
+
+async def silent_sink(server, idx, ws):
+    """Przyjmuje audio i nigdy nie odpowiada."""
+    async for msg in ws:
+        if isinstance(msg, bytes):
+            server.audio_bytes[idx] += len(msg)
+
+
+async def error_503_and_close(server, idx, ws):
+    await ws.send(json.dumps({"tokens": [], "error_code": 503, "error_type": "unavailable", "error_message": "busy"}))
+    await ws.close()
+
+
+async def test_stop_timeout_reports_gap_for_unfinalized_audio():
+    server = FakeSoniox([silent_sink])
+    events = []
+    async with running(server) as url:
+        t = SonioxTranscriber("k", "pl", False, events.append, url=url)
+        await t.start()
+        t.send_audio(chunk(0))
+        t.send_audio(chunk(1))
+        await wait_for(lambda: server.audio_bytes and server.audio_bytes[0] == 2 * len(CHUNK))
+        await t.stop(timeout=0.3)
+    gaps = [e for e in events if isinstance(e, SttGap)]
+    assert len(gaps) == 1
+    assert gaps[0].t_start == pytest.approx(0.0) and gaps[0].t_end == pytest.approx(0.2)
+    assert events[-1] == SttStatus("stopped")
+
+
+async def test_gap_is_reported_after_reconnect():
+    server = FakeSoniox([error_503_and_close, echo_words])
+    events = []
+    async with running(server) as url:
+        t = SonioxTranscriber("k", "pl", False, events.append, url=url, backoff=(0.3,))
+        t.BUFFER_SECONDS = 0.3
+        await t.start()
+        await wait_for(lambda: t._attempt >= 1)  # trwa backoff, brak połączenia
+        for i in range(5):
+            t.send_audio(chunk(i))
+        await wait_for(lambda: any(isinstance(e, SttGap) for e in events))
+        await wait_for(lambda: len(finals(events)) == 3)
+        await t.stop(timeout=2)
+    gaps = [e for e in events if isinstance(e, SttGap)]
+    assert len(gaps) == 1
+    assert gaps[0].t_start == pytest.approx(0.0) and gaps[0].t_end == pytest.approx(0.2)
+    assert events.index(gaps[0]) > events.index(SttStatus("connected"))
