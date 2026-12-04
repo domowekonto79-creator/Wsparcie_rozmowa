@@ -54,7 +54,6 @@ class SonioxTranscriber:
         self._attempt = 0
         self._closing = False
         self._wakeup = asyncio.Event()
-        self._finished = asyncio.Event()
         self._stop_requested = asyncio.Event()
         self._task: asyncio.Task | None = None
 
@@ -75,17 +74,21 @@ class SonioxTranscriber:
         if self._task is None:
             return
         try:
-            await asyncio.wait_for(self._finished.wait(), timeout)
-        except asyncio.TimeoutError:
-            log.warning("Soniox nie zakończył strumienia w %.0f s", timeout)
-            lost = list(self._inflight) + list(self._pending)
-            if lost:
-                self._note_dropped(lost[0].t_start, lost[-1].t_end)
-            self._flush_dropped()
+            done, _ = await asyncio.wait({self._task}, timeout=timeout)
+            if not done:
+                log.warning("Soniox nie zakończył strumienia w %.0f s", timeout)
+                lost = list(self._inflight) + list(self._pending)
+                if lost:
+                    self._note_dropped(lost[0].t_start, lost[-1].t_end)
+                self._flush_dropped()
         finally:
             self._task.cancel()
-            with suppress(asyncio.CancelledError):
+            try:
                 await self._task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                log.exception("Soniox: zadanie zakończyło się wyjątkiem")
             self._on_event(SttStatus("stopped"))
 
     # --- bufor ---------------------------------------------------------
@@ -134,13 +137,11 @@ class SonioxTranscriber:
             except FatalSttError as e:
                 log.error("Soniox: błąd krytyczny: %s", e)
                 self._on_event(SttStatus("error", str(e)))
-                self._finished.set()
                 return
             except InvalidStatus as e:
                 code = e.response.status_code
                 if code in FATAL_ERROR_CODES:
                     self._on_event(SttStatus("error", f"Soniox {code}: odmowa połączenia"))
-                    self._finished.set()
                     return
                 log.warning("Soniox: odrzucone połączenie (%s)", code)
             except (OSError, ConnectionClosed, InvalidHandshake, RetryableSttError, asyncio.TimeoutError) as e:
@@ -148,10 +149,8 @@ class SonioxTranscriber:
             except Exception as e:
                 log.exception("Soniox: nieoczekiwany błąd")
                 self._on_event(SttStatus("error", f"Nieoczekiwany błąd transkrypcji: {e}"))
-                self._finished.set()
                 return
             if self._closing and not self._pending and not self._inflight:
-                self._finished.set()
                 return
             delay = self._backoff[min(self._attempt, len(self._backoff) - 1)]
             self._attempt += 1
@@ -216,6 +215,5 @@ class SonioxTranscriber:
                 if not self._closing:
                     raise RetryableSttError("Soniox zakończył strumień bez żądania")
                 self._inflight.clear()
-                self._finished.set()
                 return
         raise RetryableSttError("Połączenie zamknięte przez serwer")

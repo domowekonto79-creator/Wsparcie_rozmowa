@@ -300,3 +300,21 @@ def test_note_dropped_does_not_merge_disjoint_intervals():
     t._flush_dropped()
     gaps = [e for e in events if isinstance(e, SttGap)]
     assert [(g.t_start, g.t_end) for g in gaps] == [(0.0, 0.2), (5.0, 5.1)]
+
+
+async def test_stop_returns_quickly_when_task_died_from_callback_error():
+    events = []
+
+    def on_event(e):
+        events.append(e)
+        if e == SttStatus("connecting"):
+            raise RuntimeError("błąd w callbacku")
+
+    t = SonioxTranscriber("k", "pl", False, on_event, url="ws://127.0.0.1:9", backoff=(0.01,))
+    await t.start()
+    await wait_for(lambda: t._task.done())
+    loop = asyncio.get_running_loop()
+    t0 = loop.time()
+    await t.stop(timeout=5)  # nie może czekać do limitu ani rzucać wyjątku
+    assert loop.time() - t0 < 1.0
+    assert events[-1] == SttStatus("stopped")
