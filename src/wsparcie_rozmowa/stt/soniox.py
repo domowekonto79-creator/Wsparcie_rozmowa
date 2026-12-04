@@ -156,7 +156,8 @@ class SonioxTranscriber:
 
     async def _session(self) -> None:
         headers = {"Authorization": f"Bearer {self._api_key}"}
-        async with connect(self._url, additional_headers=headers, open_timeout=10) as ws:
+        async with connect(self._url, additional_headers=headers, open_timeout=10,
+                           ping_interval=5, ping_timeout=10, close_timeout=2) as ws:
             await ws.send(build_config(self._language, self._diarization, self._endpoint_detection))
             self._pending.extendleft(reversed(self._inflight))
             self._inflight.clear()
