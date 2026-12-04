@@ -41,17 +41,29 @@ class Settings:
 def load_settings(path: Path | None = None) -> Settings:
     path = path or config_path()
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (FileNotFoundError, json.JSONDecodeError):
+        data = json.loads(path.read_text(encoding="utf-8-sig"))  # -sig: plik zapisany w Notatniku z BOM
+    except FileNotFoundError:
         return Settings()
-    known = {k: v for k, v in data.items() if k in Settings.__dataclass_fields__}
+    except (OSError, ValueError) as e:  # ValueError obejmuje JSONDecodeError i UnicodeDecodeError
+        log.warning("Nieczytelny plik ustawień (%s) - używam domyślnych", type(e).__name__)
+        return Settings()
+    if not isinstance(data, dict):
+        log.warning("Plik ustawień nie zawiera obiektu JSON - używam domyślnych")
+        return Settings()
+    defaults = Settings()
+    known = {
+        k: v for k, v in data.items()
+        if k in Settings.__dataclass_fields__ and type(v) is type(getattr(defaults, k))
+    }
     return Settings(**known)
 
 
 def save_settings(settings: Settings, path: Path | None = None) -> None:
     path = path or config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(asdict(settings), ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp = path.with_name(path.name + ".tmp")  # awaria w trakcie zapisu nie zostawi uciętego pliku
+    tmp.write_text(json.dumps(asdict(settings), ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
 
 
 def get_soniox_key() -> str | None:

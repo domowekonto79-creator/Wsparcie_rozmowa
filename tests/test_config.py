@@ -57,3 +57,39 @@ def test_soniox_key_roundtrip(memory_keyring):
     assert get_soniox_key() is None
     set_soniox_key("  abc  ")
     assert get_soniox_key() == "abc"
+
+
+@pytest.mark.parametrize("content", [
+    b"",
+    b'{"language": "en", "outp',
+    b"[]",
+    b"null",
+    '{"output_dir": "Łódź"}'.encode("cp1250"),  # Notatnik zapisał w ANSI
+])
+def test_unreadable_file_gives_defaults(tmp_path, content):
+    path = tmp_path / "config.json"
+    path.write_bytes(content)
+    assert load_settings(path) == Settings()
+
+
+def test_bom_is_accepted(tmp_path):
+    path = tmp_path / "config.json"
+    path.write_text('{"language": "en"}', encoding="utf-8-sig")
+    assert load_settings(path).language == "en"
+
+
+def test_values_of_wrong_type_fall_back_to_defaults(tmp_path):
+    path = tmp_path / "config.json"
+    path.write_text('{"language": "en", "output_dir": 5, "window_geometry": null, "headphones_reminder": "nie"}',
+                    encoding="utf-8")
+    s = load_settings(path)
+    assert s == Settings(language="en")
+    assert s.output_path == default_output_dir()
+
+
+def test_save_leaves_no_temporary_file(tmp_path):
+    path = tmp_path / "config.json"
+    save_settings(Settings(language="en"), path)
+    save_settings(Settings(language="pl"), path)
+    assert load_settings(path).language == "pl"
+    assert not (tmp_path / "config.json.tmp").exists()
