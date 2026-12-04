@@ -3,7 +3,7 @@ import pytest
 from keyring.backend import KeyringBackend
 
 from wsparcie_rozmowa.config import (
-    Settings, default_output_dir, get_soniox_key, load_settings, save_settings, set_soniox_key,
+    Settings, app_dir, default_output_dir, get_soniox_key, load_settings, save_settings, set_soniox_key,
 )
 
 
@@ -93,3 +93,9 @@ def test_save_leaves_no_temporary_file(tmp_path):
     save_settings(Settings(language="pl"), path)
     assert load_settings(path).language == "pl"
     assert not (tmp_path / "config.json.tmp").exists()
+
+
+def test_default_output_dir_is_in_app_dir():
+    assert default_output_dir() == app_dir() / "Rozmowy"
+    assert (app_dir() / "pyproject.toml").exists()  # uruchomienie ze źródeł
+    assert Settings().output_path == default_output_dir()

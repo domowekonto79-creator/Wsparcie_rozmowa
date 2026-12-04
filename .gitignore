@@ -27,3 +27,6 @@ build/
 # Nagrania testowe
 nagrania_test/
 *.wav
+
+# Transkrypty rozmów (dane osobowe)
+Rozmowy/

@@ -1,11 +1,12 @@
 import json
 import logging
+import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import keyring
 from keyring.errors import KeyringError
-from platformdirs import user_config_dir, user_documents_dir, user_log_dir
+from platformdirs import user_config_dir, user_log_dir
 
 log = logging.getLogger(__name__)
 
@@ -22,14 +23,25 @@ def log_dir() -> Path:
     return Path(user_log_dir(APP_NAME, appauthor=False))
 
 
+def app_dir() -> Path:
+    """Katalog aplikacji: folder pliku .exe po spakowaniu, katalog projektu przy uruchomieniu ze źródeł."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    here = Path(__file__).resolve()
+    for parent in here.parents:
+        if (parent / "pyproject.toml").exists():
+            return parent
+    return here.parents[2]
+
+
 def default_output_dir() -> Path:
-    return Path(user_documents_dir()) / APP_NAME
+    return app_dir() / "Rozmowy"
 
 
 @dataclass
 class Settings:
     language: str = "pl"
-    output_dir: str = ""          # pusty = domyślny folder w Dokumentach
+    output_dir: str = ""          # pusty = domyślny folder Rozmowy w katalogu aplikacji
     window_geometry: str = ""     # base64 z QWidget.saveGeometry()
     headphones_reminder: bool = True
 
