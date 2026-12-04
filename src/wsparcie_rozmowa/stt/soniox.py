@@ -181,12 +181,11 @@ class SonioxTranscriber:
     async def _sender(self, ws: ClientConnection) -> None:
         while True:
             while self._pending:
-                chunk = self._pending[0]
+                chunk = self._pending.popleft()
                 if self._offset is None:
                     self._offset = chunk.t_start
-                await ws.send(chunk.pcm)
-                self._pending.popleft()
                 self._inflight.append(chunk)
+                await ws.send(chunk.pcm)
             if self._closing:
                 await ws.send("")  # koniec strumienia
                 return

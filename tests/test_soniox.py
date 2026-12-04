@@ -1,6 +1,6 @@
 import asyncio
 import json
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 import pytest
 from websockets.asyncio.server import serve
@@ -259,3 +259,33 @@ async def test_stop_during_backoff_does_not_wait_for_it():
     assert elapsed < 1.5
     assert len(finals(events)) == 2
     assert not any(isinstance(e, SttGap) for e in events)
+
+
+async def test_sender_does_not_lose_chunk_when_trimmed_during_send():
+    gate = asyncio.Event()
+    sent = []
+
+    class SlowWs:
+        async def send(self, data):
+            sent.append(data)
+            if len(sent) == 1:
+                await gate.wait()
+
+    t = SonioxTranscriber("k", "pl", False, lambda e: None, url="ws://127.0.0.1:9")
+    t.BUFFER_SECONDS = 0.3
+    for i in range(3):
+        t.send_audio(chunk(i))
+    task = asyncio.create_task(t._sender(SlowWs()))
+    await wait_for(lambda: len(sent) == 1)
+    t.send_audio(chunk(3))  # przepełnia bufor w trakcie wysyłania
+    gate.set()
+    await wait_for(lambda: len(sent) == 4 or not t._pending)
+    task.cancel()
+    with suppress(asyncio.CancelledError):
+        await task
+    # żaden fragment nie może zniknąć bez śladu: każdy jest w buforze albo w przedziale utraconym
+    kept = {round(c.t_start, 2) for c in list(t._pending) + list(t._inflight)}
+    lost_start, lost_end = t._dropped
+    for i in range(4):
+        start = round(i * 0.1, 2)
+        assert start in kept or lost_start - 1e-9 <= start and start + 0.1 <= lost_end + 1e-9
