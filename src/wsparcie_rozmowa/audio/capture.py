@@ -29,8 +29,10 @@ class CaptureManager:
         self.loopback_name = ""
 
     def start(self) -> None:
-        self._pa = pyaudio.PyAudio()
+        """Rzuca wyłącznie CaptureError; po błędzie PortAudio jest zamknięte (inaczej restart
+        nie odświeżyłby listy urządzeń - PortAudio skanuje je tylko przy pierwszej inicjalizacji)."""
         try:
+            self._pa = pyaudio.PyAudio()
             try:
                 wasapi = self._pa.get_host_api_info_by_type(pyaudio.paWASAPI)
             except OSError as e:
@@ -54,22 +56,29 @@ class CaptureManager:
         except CaptureError:
             self.stop()
             raise
-        except OSError as e:
+        except Exception as e:  # OSError z PortAudio, ale też ValueError/KeyError z PyAudioWPatch
             self.stop()
-            raise CaptureError(f"Nie udało się otworzyć urządzenia audio: {e}") from e
+            raise CaptureError(f"Nie udało się uruchomić przechwytu audio: {e}") from e
         log.info("Przechwyt: mikrofon=%s, wyjście=%s", self.mic_name, self.loopback_name)
 
     def stop(self) -> None:
-        for stream in self._streams:
+        """Nie rzuca wyjątków: restart() musi zawsze dojść do start()."""
+        streams, self._streams = self._streams, []
+        for stream in streams:
             try:
                 stream.stop_stream()
+            except Exception:
+                log.warning("Błąd zatrzymywania strumienia audio", exc_info=True)
+            try:
                 stream.close()
-            except OSError:
+            except Exception:
                 log.warning("Błąd zamykania strumienia audio", exc_info=True)
-        self._streams = []
-        if self._pa is not None:
-            self._pa.terminate()
-            self._pa = None
+        pa, self._pa = self._pa, None
+        if pa is not None:
+            try:
+                pa.terminate()  # zamyka też strumienie otwarte w połowie nieudanego start()
+            except Exception:
+                log.warning("Błąd zamykania PortAudio", exc_info=True)
 
     def restart(self) -> None:
         """Ponowna inicjalizacja PortAudio - odświeża listę urządzeń i domyślne urządzenia."""
@@ -90,22 +99,30 @@ class CaptureManager:
         channels = int(info["maxInputChannels"]) or 1
         rate = int(info["defaultSampleRate"])
         mixer = Downmixer(rate, channels)
+        status_logged = False
 
         def callback(in_data, frame_count, time_info, status):
+            nonlocal status_logged
             if is_mic:
                 self._last_mic = time.monotonic()
+            if status and not status_logged:  # np. paInputOverflow - diagnostyka trzasków, raz na strumień
+                status_logged = True
+                log.warning("Przechwyt %s: flagi PortAudio %#x", info["name"], status)
             try:
                 on_pcm(mixer.process(in_data))
             except Exception:
                 log.exception("Błąd przetwarzania audio")
             return (None, pyaudio.paContinue)
 
-        return self._pa.open(
-            format=pyaudio.paInt16,
-            channels=channels,
-            rate=rate,
-            input=True,
-            input_device_index=int(info["index"]),
-            frames_per_buffer=rate // 10,
-            stream_callback=callback,
-        )
+        try:
+            return self._pa.open(
+                format=pyaudio.paInt16,
+                channels=channels,
+                rate=rate,
+                input=True,
+                input_device_index=int(info["index"]),
+                frames_per_buffer=rate // 10,
+                stream_callback=callback,
+            )
+        except OSError as e:
+            raise CaptureError(f"Nie udało się otworzyć urządzenia „{info['name']}”: {e}") from e
